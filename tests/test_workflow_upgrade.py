@@ -107,6 +107,47 @@ class TestProgress(unittest.TestCase):
         p.say("正在生成交付内容")
         self.assertIn("正在生成交付内容", plane.edits[-1])
 
+    def test_concurrent_heartbeat_and_main_no_deadlock(self):
+        """心跳线程与主线程并发编辑同一条进度评论：无死锁、无异常、不新增评论。"""
+        import threading
+        import time
+
+        class SlowEditPlane(FakePlane):
+            def edit_comment(self, pid, iid, cid, html):
+                time.sleep(0.0005)  # 放大竞争窗口，逼出无锁时会发生的并发交错
+                super().edit_comment(pid, iid, cid, html)
+
+        plane = SlowEditPlane()
+        p = Progress(plane, "p", "i", "title")
+        p.set_steps(["执行", "回填"])
+        errors = []
+
+        def heartbeat():
+            try:
+                for k in range(30):
+                    p.say(f"心跳 {k}")
+                    time.sleep(0.001)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        def main():
+            try:
+                for k in range(30):
+                    p.step(0, "done" if k % 2 else "doing", f"步骤 {k}")
+                    time.sleep(0.001)
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        t1 = threading.Thread(target=heartbeat)
+        t2 = threading.Thread(target=main)
+        t1.start(); t2.start()
+        t1.join(timeout=10); t2.join(timeout=10)
+        self.assertFalse(t1.is_alive(), "心跳线程未退出（疑似死锁）")
+        self.assertFalse(t2.is_alive(), "主线程未退出（疑似死锁）")
+        self.assertEqual(errors, [])
+        self.assertEqual(len(plane.comments), 1, "并发不应新增独立评论")
+        self.assertGreater(len(plane.edits), 0)
+
 
 class TestTriageJson(unittest.TestCase):
     def test_valid_json(self):

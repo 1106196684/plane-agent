@@ -71,6 +71,9 @@ class Progress:
         self.title = title
         self.steps: list[tuple[str, str]] = []
         self.note: str = ""  # 当前正在做什么（人话）
+        # 心跳线程(say)与主线程(step/set_steps)会并发改状态并编辑同一条评论。
+        # 用一把锁把「改状态→渲染→提交」串成原子操作，避免读到半更新状态或并发 edit。
+        self._lock = threading.Lock()
         self.comment_id = plane.add_comment(project_id, issue_id, self.render())
         log.info("进度评论已创建 %s", self.comment_id[:8])
 
@@ -96,22 +99,31 @@ class Progress:
 
     def say(self, note: str) -> None:
         """更新当前动作说明（人话），原地编辑。"""
-        self.note = note
-        self.flush()
+        with self._lock:
+            self.note = note
+            self._flush_locked()
 
     def set_steps(self, steps: list[str]) -> None:
-        self.steps = [(s, "todo") for s in steps]
-        self.flush()
+        with self._lock:
+            self.steps = [(s, "todo") for s in steps]
+            self._flush_locked()
 
     def step(self, index: int, status: str, note: str = "") -> None:
-        if 0 <= index < len(self.steps):
-            label, _ = self.steps[index]
-            self.steps[index] = (label, status)
-            if status == "doing" and note:
-                self.note = note
-            self.flush()
+        with self._lock:
+            if 0 <= index < len(self.steps):
+                label, _ = self.steps[index]
+                self.steps[index] = (label, status)
+                if status == "doing" and note:
+                    self.note = note
+                self._flush_locked()
 
     def flush(self) -> None:
+        """外部显式刷新入口（拿锁）。"""
+        with self._lock:
+            self._flush_locked()
+
+    def _flush_locked(self) -> None:
+        """真正提交编辑；调用方必须已持有 self._lock。"""
         try:
             self.plane.edit_comment(self.project_id, self.issue_id, self.comment_id, self.render())
         except Exception as exc:  # noqa: BLE001

@@ -1,5 +1,14 @@
 # 变更说明
 
+## v0.3.1-alpha · 2026-11-30
+
+工作流升级的第三方验收意见对照处理（无阻断项）。
+
+- **修 P2-1（文档笔误）**：v0.3.0「基础设施」段的"需建 5 个状态"改为"需在 Plane 默认状态之外额外建 5 个状态"，并说明 Backlog（租约退回/fallback，按 group 匹配）与 Done（闸门关闭兼容模式，按 completed group 匹配）是默认状态、无需另建。
+- **修 OBS-1（进度评论并发编辑）**：`Progress` 加 `threading.Lock`，把 `say`/`set_steps`/`step` 的状态变更与 `flush` 提交串成原子操作（`_flush_locked`）。心跳线程与主线程并发编辑同一条进度评论时，不会再读到半更新状态或并发 `edit_comment`。新增 `test_concurrent_heartbeat_and_main_no_deadlock` 测试：放大竞争窗口下无死锁、无异常、不新增评论。全套 23 项测试通过。
+- **OBS-2（triage 全量比对）记录为已知取舍，不改代码**：查重对全项目工单做 `difflib` 比对，工单上百时每轮分诊有可感知开销。但 triage 默认关闭，个人自用规模（当前个位数工单）无影响；加标题粗筛反而会漏掉"标题不同、正文重复"的工单，为不存在的性能问题引入正确性风险不划算。将来若工单量大到卡顿，可在 `find_duplicate` 里加标题粗筛。
+- **验收意见第五节三项声明已用证据核实**：①Plane EXAMPLE 项目 5 个状态齐全、group 全对（Human Review=started、Ready for AI=unstarted）；②实跑日志确认 ISSUE-15（闸门开）/ISSUE-16（闸门关）各一张、临时单已删、当前剩 3 张真实工单；③REQ-6 方案 A 由用户在本会话明确拍板。均属实，无需补验。
+
 ## v0.3.0-alpha · 2026-11-30
 
 工作流升级：把 Plane 官方 Agents 的 5 个先进环节落地到个人自用版本（REQ-1~5）。
@@ -18,7 +27,7 @@
 
 ### 基础设施
 
-- Plane 项目需建 5 个状态：`Clarifying`(unstarted)、`Ready for AI`(unstarted)、`AI Developing`(started)、`Human Review`(started)、`Blocked`(unstarted)。本次已在 EXAMPLE 项目建好。
+- 需在 Plane 默认状态（Backlog/Todo/In Progress/Done/Cancelled）之外**额外建 5 个状态**：`Clarifying`(unstarted)、`Ready for AI`(unstarted)、`AI Developing`(started)、`Human Review`(started)、`Blocked`(unstarted)。Backlog 用于租约自愈退回与 fallback（按 group 匹配），Done 用于 `require_ready_gate:false` 兼容模式（按 completed group 匹配），两者是 Plane 默认状态无需另建。本次已在 EXAMPLE 项目建好这 5 个额外状态。
 
 ### 验证
 

@@ -235,7 +235,7 @@ Plane 侧状态是权威，本地 `state/agent.db` 只是去重与历史记录�
 - `md_to_html` 对数字编号列表、紧凑标题渲染不全，报告在 Plane 里可能显示偏平（L2 打磨项）。
 - 联网搜索依赖 Tavily（免费额度 1000 次/月）；无 key 时调研任务退回「基于既有知识加工 + 标注待核实」。
 - Plane v1 的 `issue.labels` 返回标签 id 字符串列表，路由通过项目 labels 接口做 id→name 映射（已处理）。
-- **Triage 分诊默认关闭**：`agent.triage_enabled=false`。打开后先观察几天"只出建议"的判断质量，再决定是否让它写 priority/labels；查重是 `difflib` 模糊匹配，不是语义向量。
+- **Triage 分诊默认关闭**：`agent.triage_enabled=false`。打开后先观察几天"只出建议"的判断质量，再决定是否让它写 priority/labels；查重是 `difflib` 模糊匹配，不是语义向量。查重会对全项目工单逐一比对，个人自用（个位数工单）无感；工单多到上百后若变慢，可在 `find_duplicate` 里加标题粗筛。
 - **Plane CE 没有原生"任务完成弹窗"**：只有应用内铃铛红点（需打开 Plane 点开看），本包不提供桌面/网页弹窗。
 - **用轮询而非 webhook（有意选择）**：worker 靠 `watch` 常驻或计划任务每 2 分钟拉一轮工单，不接 webhook。个人本机多在 NAT 后，Plane 回调不到，webhook 要内网穿透、维护成本高；领取时即时发的进度评论已经给了"秒级确认"。代价是工单从建好到被领取最多等一个轮询周期。
 
