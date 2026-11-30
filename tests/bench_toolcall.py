@@ -75,7 +75,7 @@ def summarize(tag, body, elapsed):
 # A. 需要联网的事实题
 a, ta = call([
     {"role": "system", "content": "You are a helpful assistant. Use web_search when you need real-time or factual information you cannot be sure about."},
-    {"role": "user", "content": "示例人物在某年度是否通过某项考试？请给出确切结论。"},
+    {"role": "user", "content": "2026 年某全国性考试的报名人数是多少？请给出确切结论。"},
 ])
 summarize("A 事实题（期望主动 web_search）", a, ta)
 
@@ -89,12 +89,12 @@ summarize("B 知识题（期望直接答、不误调）", b, tb)
 # C. 给定 tool 结果后能否正常作答
 c, tc_ = call([
     {"role": "system", "content": "You are a helpful assistant."},
-    {"role": "user", "content": "示例查询结果如何？"},
+    {"role": "user", "content": "2026 年某全国性考试的报名人数是多少？"},
     {"role": "assistant", "content": None, "tool_calls": [{
         "id": "call_1", "type": "function",
-        "function": {"name": "web_search", "arguments": '{"query":"示例查询关键词"}'},
+        "function": {"name": "web_search", "arguments": '{"query":"2026 全国考试 报名人数"}'},
     }]},
-    {"role": "tool", "tool_call_id": "call_1", "content": "查询无结果：未找到示例人物的公开录取信息。"},
+    {"role": "tool", "tool_call_id": "call_1", "content": "查询无结果：未找到该考试的公开报名人数信息。"},
 ])
 summarize("C 给定结果后作答（期望不编造）", c, tc_)
 

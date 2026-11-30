@@ -92,7 +92,7 @@ class TestReadableError(unittest.TestCase):
 class TestProgress(unittest.TestCase):
     def test_first_screen_has_confirmation(self):
         plane = FakePlane()
-        p = Progress(plane, "p", "i", "ISSUE-1 测试")
+        p = Progress(plane, "p", "i", "TEST-1 测试")
         self.assertIn("已收到任务", plane.comments[0])
         # 原地编辑：add 一次，后续全是 edit
         p.set_steps(["读取", "执行"])

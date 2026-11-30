@@ -29,7 +29,6 @@ agent:
   developing_state: "AI Developing" # worker 领取后置为此状态
   review_state: "Human Review"      # 完成后停这里，等人验收并标 Done
   clarifying_state: "Clarifying"    # 分诊发现信息不足时置此状态
-  blocked_state: "Blocked"
 
   # ---- Triage 结构化分诊（默认关闭，先观察再开写权限）----
   triage_enabled: false

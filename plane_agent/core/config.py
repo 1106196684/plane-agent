@@ -53,7 +53,6 @@ def _default_cfg() -> dict:
             "developing_state": "AI Developing",
             "review_state": "Human Review",
             "clarifying_state": "Clarifying",
-            "blocked_state": "Blocked",
             # ---- Triage 结构化分诊（REQ-2，默认关闭）----
             "triage_enabled": False,
             "triage_model": "",

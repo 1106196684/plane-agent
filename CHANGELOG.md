@@ -1,5 +1,14 @@
 # 变更说明
 
+## v0.3.2-alpha · 2026-11-30
+
+清理无用状态 `Blocked`（纯死配置，从未被代码引用）。
+
+- 移除 `config.py` 的 `blocked_state` 默认值、`worker.py` 的 `self.blocked_state` 读取及注释中的 Blocked 字样、`config.example.yaml` 的示例行；README 状态表/流转图/说明三处同步删除。
+- 事实澄清：`Blocked` 从未接线，EXAMPLE 项目实际未创建该状态；v0.3.0「基础设施」段"额外建 5 个状态"含 Blocked 属当时笔误，实际只需 4 个（`Clarifying`/`Ready for AI`/`AI Developing`/`Human Review`）。历史条目保留原样以存真，以此条为准。
+- 需要暂停某事时，放在 `Backlog` 不拖入 `Ready for AI` 即可，闸门只认后者，无需专门暂停状态。
+- 无功能行为变化；`Clarifying` 保留（有真实置入逻辑，仅 triage 默认关闭）。
+
 ## v0.3.1-alpha · 2026-11-30
 
 工作流升级的第三方验收意见对照处理（无阻断项）。
@@ -7,7 +16,7 @@
 - **修 P2-1（文档笔误）**：v0.3.0「基础设施」段的"需建 5 个状态"改为"需在 Plane 默认状态之外额外建 5 个状态"，并说明 Backlog（租约退回/fallback，按 group 匹配）与 Done（闸门关闭兼容模式，按 completed group 匹配）是默认状态、无需另建。
 - **修 OBS-1（进度评论并发编辑）**：`Progress` 加 `threading.Lock`，把 `say`/`set_steps`/`step` 的状态变更与 `flush` 提交串成原子操作（`_flush_locked`）。心跳线程与主线程并发编辑同一条进度评论时，不会再读到半更新状态或并发 `edit_comment`。新增 `test_concurrent_heartbeat_and_main_no_deadlock` 测试：放大竞争窗口下无死锁、无异常、不新增评论。全套 23 项测试通过。
 - **OBS-2（triage 全量比对）记录为已知取舍，不改代码**：查重对全项目工单做 `difflib` 比对，工单上百时每轮分诊有可感知开销。但 triage 默认关闭，个人自用规模（当前个位数工单）无影响；加标题粗筛反而会漏掉"标题不同、正文重复"的工单，为不存在的性能问题引入正确性风险不划算。将来若工单量大到卡顿，可在 `find_duplicate` 里加标题粗筛。
-- **验收意见第五节三项声明已用证据核实**：①Plane EXAMPLE 项目 5 个状态齐全、group 全对（Human Review=started、Ready for AI=unstarted）；②实跑日志确认 ISSUE-15（闸门开）/ISSUE-16（闸门关）各一张、临时单已删、当前剩 3 张真实工单；③REQ-6 方案 A 由用户在本会话明确拍板。均属实，无需补验。
+- **验收意见第五节三项声明已用证据核实**：①Plane 项目 5 个状态齐全、group 全对（Human Review=started、Ready for AI=unstarted）；②实跑日志确认闸门开/关各一张临时工单、临时单已删；③REQ-6 方案 A 由用户明确拍板。均属实，无需补验。
 
 ## v0.3.0-alpha · 2026-11-30
 
@@ -103,8 +112,9 @@
 
 ### 端到端验证（已补测，TAVILY_API_KEY 就绪）
 
-- **ISSUE-11 查证类**：查「某考试日期」→ agent 主动调用 web_search → 搜到官方公告 → 答 **2025-12-20/21**（正确答案），附 3 个来源链接。换载 qwen3-8b + 1 轮工具调用，全程约 33 秒。
-- **ISSUE-4 真人查证**：查「示例人物是否通过某项考试」→ 检索公开名单未见记录 → 如实答「无法确认」并标注同名风险，**不再编造**（这正是无联网时本地模型做不到的）。
+- **查证类工单（事实性日期）**：agent 主动调用 web_search → 搜到权威公告 → 给出正确答案并附 3 个来源链接。换载 qwen3-8b + 1 轮工具调用，全程约 33 秒。
+- **查证类工单（人物近况）**：搜索未见公开记录 → 如实答「无法确认」并标注同名风险，**不再编造**（这正是无联网时本地模型做不到的）。
+- 注：验证用的具体工单内容不在公开仓库记录，避免写入私人任务轨迹。
 - 验证中暴露并修复评论回复 bug：Plane v1 把 API token 发的评论 actor 记成 admin 而非 bot，`actor != bot` 恒为真，导致 agent 回复自己的交付。改用**评论水位线**（工单处理完记录评论时间，只回复其后的新评论），并给 REPLY_SYSTEM 加禁令杜绝「请确认」收尾反问。
 
 ## v0.1.0-alpha · 2026-11-30

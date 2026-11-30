@@ -209,7 +209,6 @@ class Worker:
         self.developing_state = (self.agent_cfg.get("developing_state") or "AI Developing").strip()
         self.review_state = (self.agent_cfg.get("review_state") or "Human Review").strip()
         self.clarifying_state = (self.agent_cfg.get("clarifying_state") or "Clarifying").strip()
-        self.blocked_state = (self.agent_cfg.get("blocked_state") or "Blocked").strip()
         # REQ-4 心跳间隔（秒），至少 10 秒避免刷屏
         self._heartbeat_seconds = max(10, int(self.agent_cfg.get("heartbeat_seconds", 60)))
 
@@ -653,7 +652,7 @@ class Worker:
                     continue
 
                 # REQ-3 状态闸门：只领状态名 == ready_state 的工单。
-                # 其余状态（Backlog/Todo/Clarifying/Blocked…）一律不碰——
+                # 其余状态（Backlog/Todo/Clarifying…）一律不碰——
                 # 人没把工单拖进 Ready for AI 之前，随手记的灵感不会被自动执行。
                 if self.require_ready_gate and state_name_cf != ready_cf:
                     continue
