@@ -1,18 +1,100 @@
 # plane-agent
 
-面向 Plane 社区版（Plane CE）的自托管 AI 员工框架。安装一个 agent，让它领取指派给自己的工单、按标签路由到本地或云端模型、回填状态、实时更新进度、并回复同事的评论。
+**给自托管 Plane 装一个 AI 成员：你把活派给它，它自己领单、干完写回工单，还在评论区跟你汇报进度。模型和工单数据都在你自己机器上，不出内网。**
 
-> 状态：Alpha。当前支持 Plane CE v1.5.x（REST API v1）。
+它不是一个聊天机器人，也不是一个网页插件——它是一段跑在你本机的小程序，每隔一会儿去 Plane 上看一眼"有没有派给我的活"，有就接过来做。
 
-## 它做什么
+---
 
-- 领取指派给 bot 的工单，自动流转状态（Backlog → In Progress → Done）
-- 按工单标签路由到不同模型 / prompt 模板（例如「调研」标签走通用模型，「代码」标签走 coder 模型）
-- 按需加载本地模型并管理显存：8GB 显存装不下两个大模型时，加载目标前先卸载旧模型，保证单模型驻留
-- 用一条实时更新的进度评论汇报中间步骤，不刷屏
-- 同事在评论区留言时自动回复（引用式，去重）
-- 四道质量守卫：缺信息不领单、产出过短不标完成、结果被截断翻倍重试、思考型模型空正文报警
-- 联网调研（可选）：调研类工单可通过 agentic tool loop 调用 web_search 联网查证、标注来源（后端 Tavily，key 走环境变量）
+## 这东西适合你吗？
+
+**适合**，如果你同时满足这三条：
+
+- 自己搭了 Plane 社区版（CE v1.5.x），有管理员权限能给 bot 建账号、发 API token
+- 机器上有一张 8GB 左右的显卡，装了 LM Studio 跑本地模型
+- 不想把工单内容发给云端 AI——数据得留在自己内网
+
+**不适合**，如果你想要的是：
+
+- 一个真"员工"——算工时、写日报、参加评审、有工位界面（Plane CE 没有插件体系，做不到，本框架只从外部读写工单）
+- 自动从代码提交到合并 PR 的完整闭环（那是 OpenHands 的活）
+- 开箱即用的官方体验——Plane 官方有付费的 Agents 功能，但它要云端、要席位费、数据出内网
+
+一句话：**它是给"自己搭 Plane、自己有显卡、就想让 AI 帮忙干点文本活"的人用的工具。**
+
+---
+
+## 装上之后，它替你做什么？
+
+你在 Plane 里新建一个成员账号（display_name 写 `AI Agent`），把工单指派给它，然后就不用管了。它会：
+
+1. **认领**：看到指派给自己的工单，把状态从 Backlog/Todo 改成 In Progress
+2. **看标签选模型**：工单打了"调研"标签就用通用模型（能联网查证），打了"代码"标签就用代码模型
+3. **干活**：把你写的需求交给本地模型，产出结果
+4. **汇报**：在工单下发一条评论，随着执行步骤**原地刷新**，不刷屏
+5. **交单**：把结果写回评论，状态改成 Done；你还可以直接在评论区追问，它会引用回复
+
+中途崩了也没关系——它有租约自愈，超时没回填的工单会自动退回 Todo，下一轮重新干（见"执行中断自愈"一节）。
+
+---
+
+## 3 分钟跑起来
+
+```bash
+# 1. 安装
+pip install -e .
+
+# 2. 复制配置模板
+cp config.example.yaml config.yaml
+
+# 3. 编辑 config.yaml，填三样东西：
+#    - plane.api_token       bot 的 API token（建议用环境变量 PLANE_AGENT_TOKEN，别写进文件）
+#    - plane.agent_user_id   bot 成员的 user_id
+#    - plane.workspace_slug  工作区 slug
+
+# 4. 自检（会告诉你缺什么、哪里连不上）
+plane-agent doctor
+
+# 5. 手动跑一轮看看效果
+plane-agent once
+
+# 6. 确认没问题后，挂后台持续轮询
+plane-agent watch
+```
+
+> Windows 提示：如果 `python` 指向的是 Windows Store 占位符（执行报 "Python was not found"），用你实际安装的 Python 解释器绝对路径，或仓库里的 `run_once.bat` / `start_agent.bat` 入口。
+
+想用它联网查资料？在调研类路由上开 `enable_tools`，并把 Tavily 的 key 放进环境变量 `TAVILY_API_KEY`（免费 1000 次/月，不用绑卡）。没有 key 也能跑，只是调研任务会退回"基于已有知识加工 + 标明待核实"。
+
+---
+
+## 配置时最容易踩的坑
+
+这几个值填错了会直接跑不起来或变慢，先 check 一遍：
+
+| 配置项 | 正确值 | 为什么 |
+|---|---|---|
+| `local_model.parallel` | **必须是 1** | LM Studio 默认 4，会让 KV cache ×4 撑爆 8GB 显存，速度掉 4 倍 |
+| 模型 ID | 用 LM Studio `/models` 返回的**短 id**（如 `qwen/qwen3-8b`） | 不是完整的 gguf 文件路径 |
+| 思考型模型 | 设 `enable_thinking: false` | 否则 token 全进 `reasoning_content`，正文是空的 |
+| `agent.lease_timeout_minutes` | 大于"模型冷启动 + 单次最长执行" | 默认 30 分钟足够宽松；跑长脚本要调大 |
+
+完整配置表见下方"配置全表"。
+
+---
+
+## 出问题了去哪看
+
+- **配置/连通性**：`plane-agent doctor` —— 最常见的 token 失效、工作区 slug 不对、项目 id 找不到，它会直接报根因
+- **跑了一轮但没领单**：检查工单是否指派给了 bot 的 user_id、状态是不是 Backlog/Todo、描述是不是太短（少于 10 字它不会领）
+- **工单卡在 In Progress**：看租约超时设的多少，等它自动退回；或手动把状态改回 Todo 触发重跑
+- **执行历史**：本地 `state/agent.db` 的 `runs` 表记了每次用的模型、prompt、耗时、产出长度
+- **日志**：`agent.log`（后台运行时）
+
+---
+---
+
+# 以下是技术细节（开发者/排错用，日常使用不用读）
 
 ## 架构
 
@@ -34,24 +116,9 @@ plane_agent/
   prompts/*.md         # 任务类型模板（research / code / default）
 ```
 
-## 快速开始
-
-```bash
-pip install -e .
-cp config.example.yaml config.yaml
-# 编辑 config.yaml，填入 Plane token、bot user_id、工作区 slug
-# （也可用 config.json 代替，无需 PyYAML）
-
-plane-agent doctor     # 自检配置与连通性
-plane-agent once       # 跑一轮
-plane-agent watch      # 持续轮询
-```
-
-## 配置
+## 配置全表
 
 密钥不写进仓库。`config.example.yaml` 是公开模板，真实密钥建议用环境变量注入（优先级高于文件）。
-
-**关键配置项**
 
 | 字段 | 说明 |
 |---|---|
