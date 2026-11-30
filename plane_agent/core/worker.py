@@ -109,6 +109,20 @@ def _state_map(states: list[dict]) -> dict[str, str]:
     return {s["id"]: s.get("group") for s in states}
 
 
+def _parse_iso(value: str) -> datetime | None:
+    """解析 Plane 的 ISO 时间戳（兼容 Z 后缀与无时区的旧数据）。"""
+    v = (value or "").strip().replace("Z", "+00:00")
+    if not v:
+        return None
+    try:
+        dt = datetime.fromisoformat(v)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
+
+
 class Worker:
     def __init__(self, cfg: dict, plane: PlaneClient, store: StateStore) -> None:
         self.cfg = cfg
@@ -117,6 +131,8 @@ class Worker:
         self.agent_cfg = cfg.get("agent", {})
         self.bot_id = cfg["plane"]["agent_user_id"]
         self._label_cache: dict[str, dict[str, str]] = {}
+        # 租约超时（分钟）：state=started 但你迟迟没回填，就判定执行中断并退回重跑。
+        self.lease_timeout_min = int(self.agent_cfg.get("lease_timeout_minutes", 30))
 
     def _label_names(self, project: dict) -> dict[str, str]:
         """项目标签 id → name 映射（缓存，避免每条工单都拉一次）。"""
@@ -232,6 +248,45 @@ class Worker:
             f"如需返工：直接改工单描述（或把状态改回 Todo），我会自动重跑一次。</p>",
         )
         log.info("完成 %s", seq)
+
+    # ---- 租约自愈 ----
+
+    def lease_expired(self, issue: dict) -> bool:
+        """判断「处理中」租约是否超时。
+
+        租约起点 = 领取时 PATCH state→started 后 Plane 写的 `updated_at`。
+        执行期间 worker 只发/改进度评论（不改 issue），所以 updated_at 停在领取时刻；
+        完成后 PATCH state→done 会刷新它。因此 started + updated_at 过老 = 执行中断。
+        """
+        started = _parse_iso(issue.get("updated_at") or "")
+        if started is None:
+            return False  # 没有时间戳，保守不回收，避免误杀
+        age_min = (datetime.now(timezone.utc) - started).total_seconds() / 60
+        return age_min > self.lease_timeout_min
+
+    def recover_lease(self, project: dict, issue: dict, states: list[dict]) -> None:
+        """租约超时自愈：退回 Todo + 清本地去重标记 + 留说明评论。
+
+        清掉本地记录后，下一轮这个工单就是干净的 backlog 工单，会被正常重新领取。
+        """
+        seq = f"{project.get('identifier', '?')}-{issue.get('sequence_id', '?')}"
+        log.warning("租约超时（>%d 分钟），退回重跑: %s", self.lease_timeout_min, seq)
+        self.plane.add_comment(
+            project["id"],
+            issue["id"],
+            md_to_html(
+                f"## ♻️ 上次执行中断，自动重新排队\n\n"
+                f"这条工单在处理中状态停留超过 **{self.lease_timeout_min} 分钟**没有回填，"
+                "判定 worker 崩溃或被强制退出。已自动退回 Todo，下一轮会重新领取并从头执行。\n\n"
+                "如果工单执行本来就需要更久，请把 `agent.lease_timeout_minutes` 调大。"
+            ),
+        )
+        backlog = _pick_state(states, "backlog") or _pick_state(states, "unstarted")
+        if backlog:
+            self.plane.patch_issue(project["id"], issue["id"], {"state": backlog["id"]})
+        # 清掉本地 done/failed/skipped 与评论水位线，让它成为一条干净的新工单
+        self.store.delete_issue(issue["id"])
+        self._mark_reply_seen(project["id"], issue["id"])
 
     # ---- 状态回读 ----
 
@@ -357,23 +412,38 @@ class Worker:
             for issue in self.plane.issues(project["id"]):
                 if self.bot_id not in (issue.get("assignees") or []):
                     continue
+                if issue.get("archived_at"):
+                    continue
+                state_group = group_by_state.get(issue.get("state"))
                 entry = self.store.get_issue(issue["id"])
+
+                # 终态：不再处理
+                if state_group in {"completed", "cancelled"}:
+                    continue
+
+                # 「处理中」租约：Plane 侧状态是权威。未超时说明还活着，跳过；
+                # 超时说明崩了，自愈退回 Todo。本地 done 标记不参与这条判断——
+                # 崩溃时它根本来不及写，靠它只会永久卡住。
+                if state_group == "started":
+                    if self.lease_expired(issue):
+                        self.recover_lease(project, issue, states)
+                    continue
+
+                # 到这里只可能是 backlog / unstarted：正常的可领取工单。
+                # 本地 done 仅在这里用作「用户没改过的需求不重复跑」去重；
+                # 用户改了描述/状态（updated_at 漂移）就清掉标记重跑。
                 if entry and entry["done"]:
                     seen = entry["seen_updated_at"]
                     if (
                         seen
                         and issue.get("updated_at")
                         and issue["updated_at"] != seen
-                        and group_by_state.get(issue.get("state")) in {"backlog", "unstarted"}
+                        and state_group in {"backlog", "unstarted"}
                     ):
                         log.info("工单被改过，重新处理 %s-%s", project.get("identifier"), issue.get("sequence_id"))
                         self.store.delete_issue(issue["id"])
                     else:
                         continue
-                if group_by_state.get(issue.get("state")) in {"started", "completed", "cancelled"}:
-                    continue
-                if issue.get("archived_at"):
-                    continue
                 try:
                     self.handle_issue(project, issue, states)
                     self.store.set_issue(

@@ -17,6 +17,9 @@ agent:
   project_ids: []
   poll_seconds: 15
   reply_comments: true
+  # 自愈租约：工单停在「处理中」超过这个分钟数没回填，就判定 worker 崩了，
+  # 自动退回 Todo、下一轮重新领取。设为大于单条工单最长执行时间（含模型冷启动）。
+  lease_timeout_minutes: 30
 
 # ---- 执行器（llm | command | demo）----
 executor: "llm"

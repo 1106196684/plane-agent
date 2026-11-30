@@ -1,5 +1,24 @@
 # 变更说明
 
+## v0.2.2-alpha · 2026-11-30
+
+执行中断自愈：worker 崩在「处理中」的工单，下一轮能自己捡起来重跑。
+
+### 核心改动
+
+- **租约判据取代本地 done**：`run_once` 不再对 `state=started` 无条件跳过。Plane 侧状态成为权威——工单停在 started 且 `updated_at` 超过 `agent.lease_timeout_minutes`（默认 30）没回填，判定 worker 崩溃，自动退回 Todo、清掉本地去重标记和评论水位线，下一轮重新领取从头执行。
+- **本地 `done` 降级为去重标记**：只在 backlog/unstarted 阶段用于「用户没改过的不重复跑」；用户改描述/状态导致 `updated_at` 漂移就清标记重跑。它不再阻塞租约自愈——崩溃时它根本来不及写，靠它只会永久卡住。
+- **租约起点 = 领取时 PATCH state→started 的 `updated_at`**：执行期间只发/改进度评论（不动 issue），完成时 PATCH→done 刷新时间戳，所以 started + 时间戳过老 = 执行中断。`_parse_iso` 兼容 Z 后缀与无时区旧数据。
+
+### 配置
+
+- 新增 `agent.lease_timeout_minutes`（默认 30），设为大于单条工单最长执行时间（含模型冷启动）。
+
+### 验证
+
+- 新增 `tests/test_lease_recovery.py`，6 项：ISO 解析变体、未超时跳过、超时判定、无时间戳保守处理、自愈退回+清本地标记、done=1 但租约超时仍自愈——全通过。
+- 顺带统一版本号：`__init__.py` / `pyproject.toml` 都是 0.2.2（此前 doctor 报 0.1.0）。
+
 ## v0.2.1-alpha · 2026-11-30
 
 安全修复：堵住 `command` 执行器的远程命令执行与密钥泄露。

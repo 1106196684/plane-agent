@@ -43,6 +43,9 @@ def _default_cfg() -> dict:
             "project_ids": [],
             "poll_seconds": 15,
             "reply_comments": True,
+            # 租约超时：工单停在 started 超过这个分钟数就判定 worker 崩溃，
+            # 自动退回 Todo 重跑。应设为大于单条工单最长执行时间。
+            "lease_timeout_minutes": 30,
         },
         "executor": "llm",
         "llm": {

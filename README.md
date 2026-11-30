@@ -60,6 +60,7 @@ plane-agent watch      # 持续轮询
 | `llm.default_model` | 默认模型（未命中路由时用）。LM Studio 里用 `/models` 端点返回的 id，如 `qwen2.5-coder-7b-instruct`、`qwen/qwen3-8b` |
 | `local_model.parallel` | 必须设为 `1`。LM Studio 默认 parallel=4 会让 KV cache ×4 溢出显存，速度掉 4 倍 |
 | `routes` | 标签 → 模型 + prompt 模板的路由规则，顺序匹配第一条 |
+| `agent.lease_timeout_minutes` | 自愈租约超时（默认 30 分钟）。工单停在「处理中」超过此值没回填，就判定 worker 崩溃并自动退回 Todo 重跑。要大于单条工单最长执行时间 |
 | `routes[].enable_tools` | 该路由是否允许 agentic 工具调用（联网搜索）。只给调研类路由开 |
 | `TAVILY_API_KEY` | 环境变量，联网搜索的 key（不写进 config/仓库）。Tavily 免费 1000 次/月，无需卡 |
 | `command` | `executor: command` 时执行的命令。推荐 argv 列表写法，见下方安全边界 |
@@ -112,6 +113,16 @@ command_timeout: 900
 ```
 
 字符串写法也兼容：`command: "python scripts/handle.py --title \"{title}\""`。
+
+## 执行中断自愈（租约）
+
+Plane 侧状态是权威，本地 `state/agent.db` 只是去重与历史记录。领取工单时 PATCH 状态到 In Progress，Plane 会写入 `updated_at` 作为租约起点；执行期间 worker 只发/改进度评论（不动 issue），完成才 PATCH 到 Done 刷新时间戳。
+
+- 如果 worker 崩溃/被强杀，工单会卡在 In Progress。下一轮轮询发现它停留超过 `lease_timeout_minutes` 且没回填，就发一条说明评论、退回 Todo、清掉本地去重标记，**再下一轮重新领取从头执行**。
+- 本地 `done` 标记只在 Todo 阶段防止「用户没改过的需求重复跑」；它不阻塞租约自愈——崩溃时它本就来不及写。
+- 用户手动改了工单描述/状态（`updated_at` 漂移），也会触发重跑，不需要重新指派。
+
+调参建议：`lease_timeout_minutes` 要大于「模型冷启动 + 单次最长执行」的时间。8GB 显存换载约 40 秒、调研任务一轮工具调用约 30 秒，默认 30 分钟足够宽松；若你跑长脚本，按最坏情况调大。
 
 ## 已知限制与打磨项
 
