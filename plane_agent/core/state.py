@@ -48,6 +48,11 @@ class StateStore:
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
         self._conn.executescript(_SCHEMA)
         self._conn.commit()
+        # 向后兼容：老库没有 triaged 列就补上（REQ-2 分诊幂等标记）
+        cols = {r[1] for r in self._conn.execute("PRAGMA table_info(issues)").fetchall()}
+        if "triaged" not in cols:
+            self._conn.execute("ALTER TABLE issues ADD COLUMN triaged INTEGER NOT NULL DEFAULT 0")
+            self._conn.commit()
 
     # ---- issues ----
 

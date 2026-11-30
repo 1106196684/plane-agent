@@ -21,6 +21,25 @@ agent:
   # 自动退回 Todo、下一轮重新领取。设为大于单条工单最长执行时间（含模型冷启动）。
   lease_timeout_minutes: 30
 
+  # ---- 人工状态闸门（默认开启）----
+  # true  = 只有把工单拖进 Ready for AI 才执行；完成停在 Human Review，不自动标 Done。
+  # false = 退回旧行为：指派给 bot 就跑，完成直接 Done（向后兼容）。
+  require_ready_gate: true
+  ready_state: "Ready for AI"       # 人把工单拖进这个状态 = 放行
+  developing_state: "AI Developing" # worker 领取后置为此状态
+  review_state: "Human Review"      # 完成后停这里，等人验收并标 Done
+  clarifying_state: "Clarifying"    # 分诊发现信息不足时置此状态
+  blocked_state: "Blocked"
+
+  # ---- Triage 结构化分诊（默认关闭，先观察再开写权限）----
+  triage_enabled: false
+  triage_model: ""                  # 留空用 llm.default_model；建议配小模型
+  triage_min_confidence: 0.6        # 低于此置信度不写字段
+  triage_duplicate_mode: "fuzzy"    # fuzzy=difflib 查重；embedding 暂未实现，填其它值则用模型的 duplicate_of
+
+  # ---- 心跳：长任务期间每 N 秒更新一次进度评论（原地编辑，不刷屏）----
+  heartbeat_seconds: 60
+
 # ---- 执行器（llm | command | demo）----
 executor: "llm"
 

@@ -43,9 +43,24 @@ def _default_cfg() -> dict:
             "project_ids": [],
             "poll_seconds": 15,
             "reply_comments": True,
-            # 租约超时：工单停在 started 超过这个分钟数就判定 worker 崩溃，
-            # 自动退回 Todo 重跑。应设为大于单条工单最长执行时间。
+            # 租约超时：工单停在 developing 超过这个分钟数就判定 worker 崩溃，
+            # 自动退回 Backlog 重跑。应设为大于单条工单最长执行时间。
             "lease_timeout_minutes": 30,
+            # ---- 人工状态闸门（REQ-3）----
+            # true = 只有工单状态名 == ready_state 才领取；false = 退回旧行为（指派即跑）。
+            "require_ready_gate": True,
+            "ready_state": "Ready for AI",
+            "developing_state": "AI Developing",
+            "review_state": "Human Review",
+            "clarifying_state": "Clarifying",
+            "blocked_state": "Blocked",
+            # ---- Triage 结构化分诊（REQ-2，默认关闭）----
+            "triage_enabled": False,
+            "triage_model": "",
+            "triage_min_confidence": 0.6,
+            "triage_duplicate_mode": "fuzzy",
+            # ---- 心跳（REQ-4）----
+            "heartbeat_seconds": 60,
         },
         "executor": "llm",
         "llm": {

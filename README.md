@@ -26,15 +26,21 @@
 
 ## 装上之后，它替你做什么？
 
-你在 Plane 里新建一个成员账号（display_name 写 `AI Agent`），把工单指派给它，然后就不用管了。它会：
+你在 Plane 里给 AI 建成员账号，把工单指派给它，**再把状态拖到 `Ready for AI`**（人工闸门，防止随手记的灵感被误执行）。它会：
 
-1. **认领**：看到指派给自己的工单，把状态从 Backlog/Todo 改成 In Progress
+1. **认领**：看到状态为 `Ready for AI` 的工单，改成 `AI Developing`，立刻发一条"已收到任务"的进度评论
 2. **看标签选模型**：工单打了"调研"标签就用通用模型（能联网查证），打了"代码"标签就用代码模型
-3. **干活**：把你写的需求交给本地模型，产出结果
-4. **汇报**：在工单下发一条评论，随着执行步骤**原地刷新**，不刷屏
-5. **交单**：把结果写回评论，状态改成 Done；你还可以直接在评论区追问，它会引用回复
+3. **干活**：把你写的需求交给本地模型，产出结果；长任务每 60 秒原地更新进度评论，让你知道它还活着
+4. **汇报**：一条**结论评论**收尾（结论 + 正文 + 下一步），过程全走那条原地刷新的进度评论，不刷屏
+5. **交单**：状态改成 `Human Review` 停住——**不自动标 Done**，你验收后自己标；还可以在评论区追问，它会引用回复
 
-中途崩了也没关系——它有租约自愈，超时没回填的工单会自动退回 Todo，下一轮重新干（见"执行中断自愈"一节）。
+中途崩了也没关系——它有租约自愈，`AI Developing` 超时没回填的工单会自动退回 Backlog，等人重新拖进 `Ready for AI` 再干（见"执行中断自愈"一节）。
+
+> 想恢复"指派即自动跑"的旧行为：把 `agent.require_ready_gate` 设为 `false`。
+
+### 需要在 Plane 里建的状态（一次性）
+
+项目要有这 5 个状态（名字必须对得上）：`Clarifying`(unstarted)、`Ready for AI`(unstarted)、`AI Developing`(started)、`Human Review`(started)、`Blocked`(unstarted)。加上原有的 Backlog/Todo/In Progress/Done/Cancelled 即可。
 
 ---
 
@@ -183,10 +189,11 @@ command_timeout: 900
 
 ## 执行中断自愈（租约）
 
-Plane 侧状态是权威，本地 `state/agent.db` 只是去重与历史记录。领取工单时 PATCH 状态到 In Progress，Plane 会写入 `updated_at` 作为租约起点；执行期间 worker 只发/改进度评论（不动 issue），完成才 PATCH 到 Done 刷新时间戳。
+Plane 侧状态是权威，本地 `state/agent.db` 只是去重与历史记录。领取工单时 PATCH 状态到 `AI Developing`，Plane 会写入 `updated_at` 作为租约起点；执行期间 worker 只发/改进度评论（不动 issue），完成才 PATCH 到 `Human Review` 刷新时间戳。
 
-- 如果 worker 崩溃/被强杀，工单会卡在 In Progress。下一轮轮询发现它停留超过 `lease_timeout_minutes` 且没回填，就发一条说明评论、退回 Todo、清掉本地去重标记，**再下一轮重新领取从头执行**。
-- 本地 `done` 标记只在 Todo 阶段防止「用户没改过的需求重复跑」；它不阻塞租约自愈——崩溃时它本就来不及写。
+- 如果 worker 崩溃/被强杀，工单会卡在 `AI Developing`。下一轮轮询发现它停留超过 `lease_timeout_minutes` 且没回填，就发一条说明评论、退回 Backlog、清掉本地去重标记，**等人重新拖进 `Ready for AI` 再执行**。
+- 停在 `Human Review` 的工单不会被误判为崩溃——租约只认 `AI Developing` 状态名。
+- 本地 `done` 标记只在可领取阶段防止「用户没改过的需求重复跑」；它不阻塞租约自愈——崩溃时它本就来不及写。
 - 用户手动改了工单描述/状态（`updated_at` 漂移），也会触发重跑，不需要重新指派。
 
 调参建议：`lease_timeout_minutes` 要大于「模型冷启动 + 单次最长执行」的时间。8GB 显存换载约 40 秒、调研任务一轮工具调用约 30 秒，默认 30 分钟足够宽松；若你跑长脚本，按最坏情况调大。
@@ -197,6 +204,8 @@ Plane 侧状态是权威，本地 `state/agent.db` 只是去重与历史记录�
 - `md_to_html` 对数字编号列表、紧凑标题渲染不全，报告在 Plane 里可能显示偏平（L2 打磨项）。
 - 联网搜索依赖 Tavily（免费额度 1000 次/月）；无 key 时调研任务退回「基于既有知识加工 + 标注待核实」。
 - Plane v1 的 `issue.labels` 返回标签 id 字符串列表，路由通过项目 labels 接口做 id→name 映射（已处理）。
+- **Triage 分诊默认关闭**：`agent.triage_enabled=false`。打开后先观察几天"只出建议"的判断质量，再决定是否让它写 priority/labels；查重是 `difflib` 模糊匹配，不是语义向量。
+- **Plane CE 没有原生"任务完成弹窗"**：只有应用内铃铛红点（需打开 Plane 点开看），本包不提供桌面/网页弹窗。
 
 ## 支持的 Plane 版本
 

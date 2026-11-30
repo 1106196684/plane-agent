@@ -13,6 +13,7 @@ from __future__ import annotations
 import html as html_lib
 import logging
 import os
+import threading
 import time
 import traceback
 from datetime import datetime, timezone
@@ -57,7 +58,11 @@ class SkipIssue(Exception):
 
 
 class Progress:
-    """每条工单一条进度评论，原地编辑，避免刷屏。"""
+    """每条工单一条进度评论，原地编辑，避免刷屏。
+
+    REQ-1：领取时首屏就给出明确"已收到"确认；每步 doing 时带一句人话说明。
+    全程原地编辑，不新增独立评论。
+    """
 
     def __init__(self, plane: PlaneClient, project_id: str, issue_id: str, title: str):
         self.plane = plane
@@ -65,30 +70,45 @@ class Progress:
         self.issue_id = issue_id
         self.title = title
         self.steps: list[tuple[str, str]] = []
+        self.note: str = ""  # 当前正在做什么（人话）
         self.comment_id = plane.add_comment(project_id, issue_id, self.render())
         log.info("进度评论已创建 %s", self.comment_id[:8])
 
     def render(self) -> str:
         icons = {"done": "✅", "doing": "⏳", "fail": "❌", "todo": "⬜"}
         rows = "".join(
-            f"<li>{icons.get(status, '⬜')} {label}</li>" for label, status in self.steps
+            f"<li>{icons.get(status, '⬜')} {html_lib.escape(label)}</li>"
+            for label, status in self.steps
         )
         done = sum(1 for _, s in self.steps if s == "done")
         total = len(self.steps)
+        note = (
+            f"<p><strong>已收到任务，开始处理</strong> · {html_lib.escape(self.note)}</p>"
+            if self.note
+            else "<p><strong>已收到任务，开始处理</strong></p>"
+        )
         return (
-            f"<p><strong>🤖 {self.title} · 进度 {done}/{total}</strong></p>"
+            f"<p><strong>🤖 {html_lib.escape(self.title)} · 进度 {done}/{total}</strong></p>"
+            f"{note}"
             f"<ul>{rows}</ul>"
             f"<p><em>本条评论会实时更新，无需刷新页面重看历史。</em></p>"
         )
+
+    def say(self, note: str) -> None:
+        """更新当前动作说明（人话），原地编辑。"""
+        self.note = note
+        self.flush()
 
     def set_steps(self, steps: list[str]) -> None:
         self.steps = [(s, "todo") for s in steps]
         self.flush()
 
-    def step(self, index: int, status: str) -> None:
+    def step(self, index: int, status: str, note: str = "") -> None:
         if 0 <= index < len(self.steps):
             label, _ = self.steps[index]
             self.steps[index] = (label, status)
+            if status == "doing" and note:
+                self.note = note
             self.flush()
 
     def flush(self) -> None:
@@ -101,6 +121,17 @@ class Progress:
 def _pick_state(states: list[dict], group: str) -> dict | None:
     for st in states:
         if st.get("group") == group:
+            return st
+    return None
+
+
+def _state_by_name(states: list[dict], name: str) -> dict | None:
+    """按状态名精确匹配（大小写不敏感）。REQ-3 的状态闸门用名字做判据。"""
+    target = (name or "").strip().casefold()
+    if not target:
+        return None
+    for st in states:
+        if (st.get("name") or "").strip().casefold() == target:
             return st
     return None
 
@@ -123,6 +154,33 @@ def _parse_iso(value: str) -> datetime | None:
     return dt
 
 
+def readable_error(exc: Exception) -> str:
+    """REQ-5：把异常翻译成用户能看懂的一句话原因，不贴堆栈/技术细节。"""
+    text = str(exc)
+    low = text.casefold()
+    if "连不上" in text or "connection" in low:
+        return "本地模型服务（LM Studio）连不上，可能没启动或刚重启。"
+    if "http 4" in low or "http 5" in low:
+        return "调用模型服务时出错了，服务可能还没就绪。"
+    if "timeout" in low or "timed out" in low:
+        return "模型这次响应太慢，超过了等待时间。"
+    if "空内容" in text or "reasoning" in low:
+        return "模型这次没产出正文，换一个非思考型模型再试。"
+    if "tavily" in low or "搜索" in text:
+        return "联网搜索这一步没成功，可能网络或搜索额度有问题。"
+    return "执行时遇到了一个内部错误。完整信息已记在本地日志，不会贴到工单里。"
+
+
+def conclusion_html(headline: str, body: str, next_step: str) -> str:
+    """REQ-5：一条 run 只发一条结论评论——首句人话 + 正文 + 一条下一步。"""
+    parts = [f"<p><strong>{html_lib.escape(headline)}</strong></p>"]
+    if body:
+        parts.append(md_to_html(body))
+    if next_step:
+        parts.append(f"<p><em>{html_lib.escape(next_step)}</em></p>")
+    return "".join(parts)
+
+
 class Worker:
     def __init__(self, cfg: dict, plane: PlaneClient, store: StateStore) -> None:
         self.cfg = cfg
@@ -131,8 +189,17 @@ class Worker:
         self.agent_cfg = cfg.get("agent", {})
         self.bot_id = cfg["plane"]["agent_user_id"]
         self._label_cache: dict[str, dict[str, str]] = {}
-        # 租约超时（分钟）：state=started 但你迟迟没回填，就判定执行中断并退回重跑。
+        # 租约超时（分钟）：state=developing 但你迟迟没回填，就判定执行中断并退回重跑。
         self.lease_timeout_min = int(self.agent_cfg.get("lease_timeout_minutes", 30))
+        # REQ-3 人工状态闸门：默认开启，只有状态名 == ready_state 才领取。
+        self.require_ready_gate = bool(self.agent_cfg.get("require_ready_gate", True))
+        self.ready_state = (self.agent_cfg.get("ready_state") or "Ready for AI").strip()
+        self.developing_state = (self.agent_cfg.get("developing_state") or "AI Developing").strip()
+        self.review_state = (self.agent_cfg.get("review_state") or "Human Review").strip()
+        self.clarifying_state = (self.agent_cfg.get("clarifying_state") or "Clarifying").strip()
+        self.blocked_state = (self.agent_cfg.get("blocked_state") or "Blocked").strip()
+        # REQ-4 心跳间隔（秒），至少 10 秒避免刷屏
+        self._heartbeat_seconds = max(10, int(self.agent_cfg.get("heartbeat_seconds", 60)))
 
     def _label_names(self, project: dict) -> dict[str, str]:
         """项目标签 id → name 映射（缓存，避免每条工单都拉一次）。"""
@@ -170,17 +237,22 @@ class Worker:
             )
             raise SkipIssue("need_description")
 
-        in_progress = _pick_state(states, "started") or _pick_state(states, "unstarted")
-        done = _pick_state(states, "completed")
-        backlog = _pick_state(states, "backlog")
+        backlog = _pick_state(states, "backlog") or _pick_state(states, "unstarted")
+        if self.require_ready_gate:
+            developing = _state_by_name(states, self.developing_state) or _pick_state(states, "started")
+            review = _state_by_name(states, self.review_state) or _pick_state(states, "completed")
+        else:
+            developing = _pick_state(states, "started") or _pick_state(states, "unstarted")
+            review = _pick_state(states, "completed")
 
         progress = Progress(self.plane, project["id"], issue["id"], f"{seq} {issue['name']}")
         progress.set_steps(["领取任务，读取工单", f"执行（{self.cfg.get('executor')}）", "回填结果与状态"])
         progress.step(0, "done")
+        progress.say("已读完工单，准备执行")
 
-        if in_progress:
-            self.plane.patch_issue(project["id"], issue["id"], {"state": in_progress["id"]})
-            log.info("状态 → %s", in_progress["name"])
+        if developing:
+            self.plane.patch_issue(project["id"], issue["id"], {"state": developing["id"]})
+            log.info("状态 → %s", developing["name"])
 
         # 路由：决定 executor 用哪个模型 / prompt
         label_names = self._label_names(project)
@@ -192,7 +264,20 @@ class Worker:
             if not gateway.ensure_model(self.cfg, ctx.model):
                 log.warning("模型 %s 加载失败，仍尝试执行", ctx.model)
 
-        progress.step(1, "doing")
+        progress.step(1, "doing", "正在生成交付内容")
+
+        # REQ-4：执行期间后台心跳，只更新进度评论，不碰 issue（不动 updated_at）。
+        stop_heartbeat = threading.Event()
+
+        def _heartbeat() -> None:
+            started_at = time.monotonic()
+            while not stop_heartbeat.wait(self._heartbeat_seconds):
+                mins = int((time.monotonic() - started_at) / 60)
+                progress.say(f"仍在处理，已运行 {mins} 分钟")
+
+        hb = threading.Thread(target=_heartbeat, name=f"hb-{issue['id'][:8]}", daemon=True)
+        hb.start()
+
         started = time.monotonic()
         try:
             output = executor.run(issue, ctx)
@@ -202,51 +287,58 @@ class Worker:
             elapsed_ms = int((time.monotonic() - started) * 1000)
             self.store.log_run(issue["id"], ctx.model or "", ctx.prompt_template or "", "error", 0, elapsed_ms)
             progress.step(1, "fail")
+            # REQ-5：失败评论不贴堆栈，只给用户能看懂的原因 + 下一步。
             self.plane.add_comment(
                 project["id"],
                 issue["id"],
-                md_to_html(f"## ❌ 执行失败\n\n```\n{str(exc)[:800]}\n```\n\n工单已退回 Backlog，等待人工处理后重新指派。"),
+                conclusion_html(
+                    "这次没能完成",
+                    readable_error(exc),
+                    "工单已退回 Backlog，稍后会自动重试；急用的话请检查描述或模型服务。",
+                ),
             )
             if backlog:
                 self.plane.patch_issue(project["id"], issue["id"], {"state": backlog["id"]})
-            log.error("失败: %s", exc)
+            log.error("失败 %s: %s", seq, traceback.format_exc())
             raise
+        finally:
+            stop_heartbeat.set()  # REQ-4：无论成功/失败都通知心跳线程退出，避免泄漏
 
         progress.step(1, "done")
 
         quality = result_problem(output)
         if quality:
             log.warning("产出过短（%d 字），不标完成", len(output.replace(" ", "")))
-            self.plane.add_comment(project["id"], issue["id"], md_to_html(output))
+            # REQ-5：过短也只发一条评论（不再发「产出」+「不合格」两条）。
             self.plane.add_comment(
                 project["id"],
                 issue["id"],
-                md_to_html(
-                    "## ⚠️ 产出不合格，没标完成\n\n"
-                    "模型只回了一句、没有实质交付。常见原因：工单信息不足，或者这件事需要联网查资料"
-                    "（本地模型不能上网，只能基于你给的素材加工）。\n\n"
-                    "工单已退回 Backlog。请把**要什么产物 / 什么格式 / 可参考的素材**写进描述，"
-                    "改完我会自动再试一次。"
+                conclusion_html(
+                    "这次产物太短，先不标完成",
+                    output,
+                    "工单已退回 Backlog。请把要什么产物、什么格式、可参考的素材写进描述，改完会自动再试。",
                 ),
             )
             if backlog:
                 self.plane.patch_issue(project["id"], issue["id"], {"state": backlog["id"]})
             raise SkipIssue("low_quality", output[:200])
 
-        self.plane.add_comment(project["id"], issue["id"], md_to_html(output))
         progress.step(2, "done")
 
-        if done:
-            self.plane.patch_issue(project["id"], issue["id"], {"state": done["id"]})
-            log.info("状态 → %s", done["name"])
-
+        # REQ-3：完成停在 Human Review，不由 agent 直接标 Done。
+        # REQ-5：产出 + 收尾合并成一条结论评论。
         self.plane.add_comment(
             project["id"],
             issue["id"],
-            f"<p>🤖 已由 <strong>{self.agent_cfg.get('name', 'AI Agent')}</strong> 处理完毕"
-            f"（{datetime.now().strftime('%m-%d %H:%M')}）。"
-            f"如需返工：直接改工单描述（或把状态改回 Todo），我会自动重跑一次。</p>",
+            conclusion_html(
+                "已完成，请过目",
+                output,
+                f"如需返工：改工单描述或把状态改回 {self.ready_state}，我会自动重跑一次。",
+            ),
         )
+        if review:
+            self.plane.patch_issue(project["id"], issue["id"], {"state": review["id"]})
+            log.info("状态 → %s", review["name"])
         log.info("完成 %s", seq)
 
     # ---- 租约自愈 ----
@@ -265,20 +357,20 @@ class Worker:
         return age_min > self.lease_timeout_min
 
     def recover_lease(self, project: dict, issue: dict, states: list[dict]) -> None:
-        """租约超时自愈：退回 Todo + 清本地去重标记 + 留说明评论。
+        """租约超时自愈：退回 Backlog + 清本地去重标记 + 留说明评论。
 
-        清掉本地记录后，下一轮这个工单就是干净的 backlog 工单，会被正常重新领取。
+        清掉本地记录后，工单回到 Backlog，等人重新拖进 Ready for AI 再跑。
         """
         seq = f"{project.get('identifier', '?')}-{issue.get('sequence_id', '?')}"
         log.warning("租约超时（>%d 分钟），退回重跑: %s", self.lease_timeout_min, seq)
         self.plane.add_comment(
             project["id"],
             issue["id"],
-            md_to_html(
-                f"## ♻️ 上次执行中断，自动重新排队\n\n"
-                f"这条工单在处理中状态停留超过 **{self.lease_timeout_min} 分钟**没有回填，"
-                "判定 worker 崩溃或被强制退出。已自动退回 Todo，下一轮会重新领取并从头执行。\n\n"
-                "如果工单执行本来就需要更久，请把 `agent.lease_timeout_minutes` 调大。"
+            conclusion_html(
+                "上次执行中断，已退回重排",
+                f"这条工单在处理中停留超过 {self.lease_timeout_min} 分钟没有回填，"
+                "判定 worker 崩了或被强制退出，已退回 Backlog。",
+                f"确认要重跑时，把工单拖进 {self.ready_state} 即可。",
             ),
         )
         backlog = _pick_state(states, "backlog") or _pick_state(states, "unstarted")
@@ -296,6 +388,99 @@ class Worker:
             return fresh.get("updated_at") or ""
         except Exception:  # noqa: BLE001
             return ""
+
+    # ---- REQ-2 Triage 分诊 ----
+
+    def run_triage(self, project: dict, issue: dict, states: list[dict]) -> None:
+        """Backlog 工单的结构化分诊。默认关闭；只写 priority/labels，不改 assignee、不关单。"""
+        from . import triage as triage_mod
+
+        agent_cfg = self.cfg.get("agent", {})
+        label_names = self._label_names(project)  # id → name
+        label_ids = self.plane.labels(project["id"])
+        label_id_set = {lb["id"] for lb in label_ids}
+        all_issues = self.plane.issues(project["id"])
+
+        result = triage_mod.triage_issue(issue, all_issues, self.cfg, label_names=label_names)
+
+        if not result["ok"]:
+            # 解析失败/置信度低：不写任何字段，只留一条说明，并打标记避免每轮重复烧 token
+            self.plane.add_comment(
+                project["id"],
+                issue["id"],
+                conclusion_html(
+                    "分诊不确定，已跳过",
+                    result["reason"] or "这次分诊没得到可靠结论。",
+                    "不影响后续执行；信息写全后分诊会自动重跑。",
+                ),
+            )
+            self.store.set_issue(
+                issue_id=issue["id"],
+                project_id=project["id"],
+                seq=f"{project.get('identifier')}-{issue.get('sequence_id')}",
+                triaged=1,
+                seen_updated_at=issue.get("updated_at") or "",
+            )
+            return
+
+        obj = result["obj"]
+        writes: dict = {}
+        priority = obj.get("priority")
+        if priority in {"low", "medium", "high", "urgent"}:
+            writes["priority"] = priority
+        valid_labels = [lid for lid in result["label_ids"] if lid in label_id_set]
+        if valid_labels:
+            writes["labels"] = valid_labels
+
+        # 缺信息 → elicitation：评论列缺什么 + 状态置 Clarifying + 水位线（人补完自动重跑）
+        if result["missing_info"]:
+            missing_text = "\n".join(f"- {m}" for m in result["missing_info"])
+            self.plane.add_comment(
+                project["id"],
+                issue["id"],
+                conclusion_html(
+                    "先补点信息我再动手",
+                    f"分诊发现还缺这些：\n{missing_text}",
+                    f"补齐后工单会自动重跑；或直接拖进 {self.ready_state}。",
+                ),
+            )
+            clarifying = _state_by_name(states, self.clarifying_state)
+            if clarifying:
+                self.plane.patch_issue(project["id"], issue["id"], {"state": clarifying["id"]})
+            self.store.set_issue(
+                issue_id=issue["id"],
+                project_id=project["id"],
+                seq=f"{project.get('identifier')}-{issue.get('sequence_id')}",
+                triaged=1,
+                seen_updated_at=issue.get("updated_at") or "",
+            )
+            return
+
+        # 正常分诊：写 priority/labels + 一条简短分诊评论
+        if writes:
+            try:
+                self.plane.patch_issue(project["id"], issue["id"], writes)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("分诊写回失败 %s: %s", issue["id"], exc)
+        dup_hint = (
+            f"疑似重复：#{result['duplicate_seq']}。" if result["duplicate_seq"] else ""
+        )
+        self.plane.add_comment(
+            project["id"],
+            issue["id"],
+            conclusion_html(
+                "分诊完成",
+                f"类型 {obj.get('type')} · 优先级 {priority or '未定'}。{dup_hint}",
+                f"确认无误后拖进 {self.ready_state} 就会开始执行。",
+            ),
+        )
+        self.store.set_issue(
+            issue_id=issue["id"],
+            project_id=project["id"],
+            seq=f"{project.get('identifier')}-{issue.get('sequence_id')}",
+            triaged=1,
+            seen_updated_at=issue.get("updated_at") or "",
+        )
 
     # ---- 评论回复 ----
 
@@ -409,12 +594,16 @@ class Worker:
         for project in self.plane.projects(self.agent_cfg.get("project_ids")):
             states = self.plane.states(project["id"])
             group_by_state = _state_map(states)
+            name_by_state = {s["id"]: (s.get("name") or "").strip().casefold() for s in states}
+            ready_cf = self.ready_state.casefold()
+            developing_cf = self.developing_state.casefold()
             for issue in self.plane.issues(project["id"]):
                 if self.bot_id not in (issue.get("assignees") or []):
                     continue
                 if issue.get("archived_at"):
                     continue
                 state_group = group_by_state.get(issue.get("state"))
+                state_name_cf = name_by_state.get(issue.get("state"), "")
                 entry = self.store.get_issue(issue["id"])
 
                 # 终态：不再处理
@@ -422,24 +611,48 @@ class Worker:
                     continue
 
                 # 「处理中」租约：Plane 侧状态是权威。未超时说明还活着，跳过；
-                # 超时说明崩了，自愈退回 Todo。本地 done 标记不参与这条判断——
+                # 超时说明崩了，自愈退回 Backlog。本地 done 标记不参与这条判断——
                 # 崩溃时它根本来不及写，靠它只会永久卡住。
-                if state_group == "started":
+                in_developing = (
+                    state_name_cf == developing_cf if self.require_ready_gate
+                    else state_group == "started"
+                )
+                # Human Review 也属 started group，但不是「处理中」，不能走租约自愈，
+                # 否则人工 review 期间会被误判崩溃退回。
+                if not self.require_ready_gate and state_name_cf == self.review_state.casefold():
+                    in_developing = False
+                if in_developing:
                     if self.lease_expired(issue):
                         self.recover_lease(project, issue, states)
                     continue
 
-                # 到这里只可能是 backlog / unstarted：正常的可领取工单。
-                # 本地 done 仅在这里用作「用户没改过的需求不重复跑」去重；
+                # REQ-2 Triage：Backlog 状态的工单先分诊一次（默认关闭）。
+                # 分诊只写 priority/labels 或置 Clarifying，不领取执行。
+                if (
+                    self.agent_cfg.get("triage_enabled", False)
+                    and state_group == "backlog"
+                    and not (entry or {}).get("triaged")
+                ):
+                    try:
+                        self.run_triage(project, issue, states)
+                        handled += 1
+                    except Exception:  # noqa: BLE001
+                        log.warning("分诊失败 %s: %s", issue.get("sequence_id"), traceback.format_exc(limit=2))
+                    continue
+
+                # REQ-3 状态闸门：只领状态名 == ready_state 的工单。
+                # 其余状态（Backlog/Todo/Clarifying/Blocked…）一律不碰——
+                # 人没把工单拖进 Ready for AI 之前，随手记的灵感不会被自动执行。
+                if self.require_ready_gate and state_name_cf != ready_cf:
+                    continue
+                if not self.require_ready_gate and state_group not in {"backlog", "unstarted"}:
+                    continue
+
+                # 到这里是可领取工单。本地 done 仅用作「用户没改过的需求不重复跑」去重；
                 # 用户改了描述/状态（updated_at 漂移）就清掉标记重跑。
                 if entry and entry["done"]:
                     seen = entry["seen_updated_at"]
-                    if (
-                        seen
-                        and issue.get("updated_at")
-                        and issue["updated_at"] != seen
-                        and state_group in {"backlog", "unstarted"}
-                    ):
+                    if seen and issue.get("updated_at") and issue["updated_at"] != seen:
                         log.info("工单被改过，重新处理 %s-%s", project.get("identifier"), issue.get("sequence_id"))
                         self.store.delete_issue(issue["id"])
                     else:

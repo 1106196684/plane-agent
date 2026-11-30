@@ -1,5 +1,30 @@
 # 变更说明
 
+## v0.3.0-alpha · 2026-11-30
+
+工作流升级：把 Plane 官方 Agents 的 5 个先进环节落地到个人自用版本（REQ-1~5）。
+
+### 核心改动
+
+- **REQ-3 人工状态闸门（P0）**：默认只在工单状态名为 `Ready for AI` 时领取。领取后置 `AI Developing`，完成停在 `Human Review`（不再自动标 Done），人验收是最后一步。租约自愈退回 `Backlog`。`agent.require_ready_gate: false` 可退回旧行为。
+- **REQ-5 单条 response**：一条 run 只发一条结论评论（首句人话 + 正文 + 一条下一步）；失败评论不再贴堆栈，只给可读原因 + 建议；过短评论合并为一条。
+- **REQ-1 thought 通道**：进度评论首屏加「已收到任务，开始处理」，每步 doing 带人话说明，全程原地编辑不刷屏。
+- **REQ-2 Triage 分诊（默认关闭）**：新增 `core/triage.py`，本地小模型输出严格 JSON（类型/优先级/建议标签/查重/置信度/缺失信息）。`difflib` 查重不上向量库；只写 priority+labels（标签按 id 映射，映射不到跳过、不新建）；缺信息置 `Clarifying` + 水位线；非法 JSON 或置信度低不写字段只留说明。分诊幂等标记存 sqlite。
+- **REQ-4 心跳**：执行期间 daemon 线程每 60 秒更新进度评论，`threading.Event` 保证退出；只动进度评论、不碰 issue 的 `updated_at`，不干扰租约判断。
+
+### 配置（均有默认值，老 config 不改也能跑）
+
+- `agent` 段新增：`require_ready_gate`(true)、`ready_state`/`developing_state`/`review_state`/`clarifying_state`/`blocked_state`、`triage_enabled`(false)、`triage_model`、`triage_min_confidence`(0.6)、`triage_duplicate_mode`(fuzzy)、`heartbeat_seconds`(60)。
+
+### 基础设施
+
+- Plane 项目需建 5 个状态：`Clarifying`(unstarted)、`Ready for AI`(unstarted)、`AI Developing`(started)、`Human Review`(started)、`Blocked`(unstarted)。本次已在 EXAMPLE 项目建好。
+
+### 验证
+
+- 新增 `tests/test_workflow_upgrade.py`（11 项）：状态名匹配、结论 HTML 转义、可读错误无堆栈、进度首屏确认+原地编辑、triage JSON 解析/校验、闸门开关默认值——全通过。全套 22 项测试通过，`compileall` 通过。
+- 实跑 2 张真实工单：①闸门开启——Backlog 工单 0 评论不碰，拖进 Ready for AI 后走 `AI Developing → Human Review`，结论评论恰好 1 条；②闸门关闭——Backlog 工单直接领取走到 Done（向后兼容）。临时工单已删除。
+
 ## v0.2.2-alpha · 2026-11-30
 
 执行中断自愈：worker 崩在「处理中」的工单，下一轮能自己捡起来重跑。

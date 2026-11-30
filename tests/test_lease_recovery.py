@@ -91,8 +91,8 @@ class LeaseTest(unittest.TestCase):
         # 退回 Todo
         self.assertEqual(len(plane.patched), 1)
         self.assertEqual(plane.patched[0][2]["state"], "state-backlog")
-        # 留了说明评论
-        self.assertTrue(any("自动重新排队" in c for c in plane.comments_added))
+        # 留了说明评论（REQ-5 改为结论式文案）
+        self.assertTrue(any("退回重排" in c or "自动重新排队" in c for c in plane.comments_added))
         # 本地 done 标记被清掉 → 下一轮能重新领取
         self.assertIsNone(store.get_issue("issue-1"))
 
