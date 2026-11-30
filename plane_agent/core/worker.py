@@ -74,6 +74,10 @@ class Progress:
         # 心跳线程(say)与主线程(step/set_steps)会并发改状态并编辑同一条评论。
         # 用一把锁把「改状态→渲染→提交」串成原子操作，避免读到半更新状态或并发 edit。
         self._lock = threading.Lock()
+        # P1：正文自带时间，摆脱 Plane 原地编辑不刷新 created_at 的显示错位。
+        # started_at 必须在首次 render() 之前初始化；completed_at 在完成态首次渲染时打戳。
+        self.started_at = datetime.now()
+        self.completed_at: datetime | None = None
         self.comment_id = plane.add_comment(project_id, issue_id, self.render())
         log.info("进度评论已创建 %s", self.comment_id[:8])
 
@@ -85,16 +89,49 @@ class Progress:
         )
         done = sum(1 for _, s in self.steps if s == "done")
         total = len(self.steps)
-        note = (
-            f"<p><strong>已收到任务，开始处理</strong> · {html_lib.escape(self.note)}</p>"
-            if self.note
-            else "<p><strong>已收到任务，开始处理</strong></p>"
-        )
+        failed = any(s == "fail" for _, s in self.steps)
+        finished = total > 0 and done == total
+        base = f"🤖 {html_lib.escape(self.title)}"
+        started = self.started_at.strftime("%H:%M:%S")
+
+        # P0：完成/失败态不再写死"已收到任务，开始处理"，也不残留 doing note。
+        if finished:
+            if self.completed_at is None:
+                self.completed_at = datetime.now()
+            ended = self.completed_at.strftime("%H:%M:%S")
+            secs = max(0, int((self.completed_at - self.started_at).total_seconds()))
+            dur = f"{secs // 60}m{secs % 60:02d}s" if secs >= 60 else f"{secs}s"
+            headline = f"{base} · ✅ 处理完成（{done}/{total}）"
+            note = (
+                f"<p><strong>开始 {started} → 完成 {ended} · 耗时 {dur}</strong>；"
+                "结论见下方评论。</p>"
+            )
+            footer = "<p><em>任务已结束，本条为最终进度。</em></p>"
+        elif failed:
+            if self.completed_at is None:
+                self.completed_at = datetime.now()
+            ended = self.completed_at.strftime("%H:%M:%S")
+            headline = f"{base} · ❌ 处理中断（{done}/{total}）"
+            note = (
+                f"<p><strong>开始 {started} → 中断 {ended}</strong>；"
+                "原因见下方评论。</p>"
+            )
+            footer = "<p><em>任务已结束，本条为最终进度。</em></p>"
+        else:
+            headline = f"{base} · 进度 {done}/{total}"
+            detail = html_lib.escape(self.note) if self.note else ""
+            note = (
+                f"<p><strong>已收到任务，开始处理</strong> · 开始 {started}"
+                + (f" · {detail}" if detail else "")
+                + "</p>"
+            )
+            footer = "<p><em>本条评论会实时更新，无需刷新页面重看历史。</em></p>"
+
         return (
-            f"<p><strong>🤖 {html_lib.escape(self.title)} · 进度 {done}/{total}</strong></p>"
+            f"<p><strong>{headline}</strong></p>"
             f"{note}"
             f"<ul>{rows}</ul>"
-            f"<p><em>本条评论会实时更新，无需刷新页面重看历史。</em></p>"
+            f"{footer}"
         )
 
     def say(self, note: str) -> None:

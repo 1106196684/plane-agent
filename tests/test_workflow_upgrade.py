@@ -107,6 +107,32 @@ class TestProgress(unittest.TestCase):
         p.say("正在生成交付内容")
         self.assertIn("正在生成交付内容", plane.edits[-1])
 
+    def test_finished_state_drops_stale_doing_note(self):
+        """完成后不再显示『开始处理』或残留的 doing 文案（P0）。"""
+        plane = FakePlane()
+        p = Progress(plane, "p", "i", "TEST-1 测试")
+        p.set_steps(["读取", "执行"])
+        p.step(1, "doing", "正在生成交付内容")
+        p.step(0, "done")
+        p.step(1, "done")
+        final = plane.edits[-1]
+        self.assertIn("处理完成", final)
+        self.assertNotIn("已收到任务，开始处理", final)
+        self.assertNotIn("正在生成交付内容", final)
+        self.assertIn("2/2", final)
+
+    def test_render_has_inline_timestamps(self):
+        """正文自带开始/完成时间，摆脱 Plane created_at 不刷新的错位（P1）。"""
+        plane = FakePlane()
+        p = Progress(plane, "p", "i", "TEST-1")
+        p.set_steps(["执行"])
+        self.assertIn("开始", plane.edits[-1])
+        p.step(0, "doing", "处理中")
+        p.step(0, "done")
+        final = plane.edits[-1]
+        self.assertIn("完成", final)
+        self.assertIn("耗时", final)
+
     def test_concurrent_heartbeat_and_main_no_deadlock(self):
         """心跳线程与主线程并发编辑同一条进度评论：无死锁、无异常、不新增评论。"""
         import threading
