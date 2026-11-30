@@ -21,6 +21,7 @@ from pathlib import Path
 from ..adapter.plane import PlaneClient
 from ..executors import get_executor
 from ..executors.base import ExecutionContext
+from ..models import gateway
 from . import router
 from .state import StateStore
 from .text import (
@@ -168,6 +169,11 @@ class Worker:
         ctx: ExecutionContext = router.resolve_context(issue, self.cfg, label_names)
         executor = get_executor(self.cfg.get("executor", "llm"), self.cfg)
 
+        # 按工单实际路由到的模型确保已加载（调研等路由会切到非默认模型）
+        if self.cfg.get("executor") == "llm" and ctx.model:
+            if not gateway.ensure_model(self.cfg, ctx.model):
+                log.warning("模型 %s 加载失败，仍尝试执行", ctx.model)
+
         progress.step(1, "doing")
         started = time.monotonic()
         try:
@@ -254,6 +260,9 @@ class Worker:
             for c in comments
             if c.get("actor") != bot
             and max(c.get("created_at") or "", c.get("edited_at") or "") > marker
+            # 跳过系统自动通知/机器人流水账（不管谁发的），防止误当成同事消息
+            and not comment_plain(c).startswith("🤖 已由")
+            and "本条评论会实时更新" not in comment_plain(c)
         ]
         if not new_human:
             return False

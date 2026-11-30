@@ -76,12 +76,18 @@ class LLMExecutor(Executor):
         return ""
 
     def _load_system(self, ctx: ExecutionContext) -> str:
-        """优先读路由指定的 prompt 模板，否则用默认硬规则。"""
+        """优先读路由指定的 prompt 模板，否则用默认硬规则。
+
+        兜底：路由里可以写 `research` 或 `research.md`，都能找到 prompts/research.md。
+        """
         if ctx.prompt_template:
             try:
                 from pathlib import Path
 
-                p = Path(__file__).resolve().parent.parent / "prompts" / ctx.prompt_template
+                name = ctx.prompt_template
+                if not name.endswith(".md"):
+                    name += ".md"
+                p = Path(__file__).resolve().parent.parent / "prompts" / name
                 if p.exists():
                     return p.read_text(encoding="utf-8")
             except OSError:

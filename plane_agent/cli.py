@@ -132,16 +132,6 @@ def run_once(cfg: dict) -> int:
     )
     store = StateStore(_data_dir(cfg) / "agent.db")
     worker = Worker(cfg, plane, store)
-
-    # 本地 LLM 且是 llm 执行器时，预检 + 确保模型已加载
-    if cfg.get("executor") == "llm":
-        llm_cfg = cfg.get("llm", {})
-        base = llm_cfg.get("base_url", "")
-        if gateway.is_local_endpoint(base):
-            model = llm_cfg.get("default_model", "")
-            if not gateway.ensure_model(cfg, model):
-                logging.getLogger("plane-agent").warning("模型 %s 加载失败，仍尝试执行", model)
-
     return worker.run_once()
 
 
