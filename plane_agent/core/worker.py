@@ -41,9 +41,11 @@ REPLY_SYSTEM = (
     "2. 只有当缺少关键信息（具体数字、日期、名单）时才提问，且最多问一个问题。\n"
     "3. 对方在追问细节就补充细化；在纠正你就先接受，再给修正后的内容。\n"
     "4. 简体中文、口语化、Markdown；一般 250 字以内。\n"
-    "5. 做不到的事（联网查资料、查某个真人的信息、读写文件、执行命令）直接说做不到，"
+    "5. 做不到的事（查某个真人的信息、读写文件、执行命令）直接说做不到，"
     "并给一条可执行的替代方案，比如请对方把材料贴进评论。\n"
-    "6. 不要输出「作为AI」这类自我介绍，不要输出思考过程。"
+    "6. 不要输出「作为AI」这类自我介绍，不要输出思考过程。\n"
+    "7. 严禁任何形式的收尾确认——不写「请确认」「确认无误」「如果还有问题」「如需修改」等句子。"
+    "答完即止，最后一句就是实质内容。"
 )
 
 
@@ -242,25 +244,40 @@ class Worker:
 
     # ---- 评论回复 ----
 
+    def _mark_reply_seen(self, project_id: str, issue_id: str) -> None:
+        """把当前评论的最新时间记为水位线，避免把自己刚发的交付当成同事新消息。
+
+        Plane v1 用 API token 发的评论，actor 记成 token 所有者（admin）而非
+        bot 成员，所以不能靠 `actor != bot` 区分自己与同事。改用时间水位线：
+        工单处理完时记录此刻最新评论时间，之后只回复晚于该时间的评论。
+        """
+        try:
+            comments = self.plane.comments(project_id, issue_id)
+            latest = max(
+                (max(c.get("created_at") or "", c.get("edited_at") or "") for c in comments),
+                default="",
+            )
+            if latest:
+                self.store.set_reply(
+                    issue_id, latest, datetime.now(timezone.utc).isoformat(timespec="seconds")
+                )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("标记评论水位线失败: %s", exc)
+
     def reply_to_comments(self, project: dict, issue: dict) -> bool:
-        bot = self.bot_id
         comments = self.plane.comments(project["id"], issue["id"])
         if not comments:
             return False
 
-        my_latest = max(
-            (c.get("created_at") or "" for c in comments if c.get("actor") == bot), default=""
-        )
+        # 水位线是主判据：Plane v1 把 API token 发的评论 actor 记成 admin 而非 bot，
+        # 故不能用 actor 区分自己/同事。_mark_reply_seen 在工单处理完时记录评论水位线，
+        # 这里只回复水位线之后真正新增、且非系统通知的评论。
         marker = (self.store.get_reply(issue["id"]) or {}).get("last") or ""
-        if my_latest and my_latest > marker:
-            marker = my_latest
-
         new_human = [
             c
             for c in comments
-            if c.get("actor") != bot
-            and max(c.get("created_at") or "", c.get("edited_at") or "") > marker
-            # 跳过系统自动通知/机器人流水账（不管谁发的），防止误当成同事消息
+            if max(c.get("created_at") or "", c.get("edited_at") or "") > marker
+            # 跳过系统自动通知/机器人流水账/进度评论（不管谁发的）
             and not comment_plain(c).startswith("🤖 已由")
             and "本条评论会实时更新" not in comment_plain(c)
         ]
@@ -268,15 +285,18 @@ class Worker:
             return False
 
         seq = f"{project.get('identifier')}-{issue.get('sequence_id')}"
+        # 取水位线之前、非流水账/非进度、长度>80 的最后一条评论作为「上次交付」。
+        # 同样不依赖 actor（Plane v1 记成 admin）。
         deliveries = [
-            comment_plain(c)
+            (max(c.get("created_at") or "", c.get("edited_at") or ""), comment_plain(c))
             for c in comments
-            if c.get("actor") == bot
-            and len(comment_plain(c)) > 80
+            if len(comment_plain(c)) > 80
             and "本条评论会实时更新" not in comment_plain(c)
             and not comment_plain(c).startswith("🤖 已由")
+            and max(c.get("created_at") or "", c.get("edited_at") or "") <= marker
         ]
-        last_delivery = deliveries[-1][:1800] if deliveries else "（还没有交付过实质内容）"
+        deliveries.sort(key=lambda x: x[0])
+        last_delivery = deliveries[-1][1][:1800] if deliveries else "（还没有交付过实质内容）"
 
         new_sorted = sorted(
             new_human, key=lambda c: max(c.get("created_at") or "", c.get("edited_at") or "")
@@ -321,7 +341,7 @@ class Worker:
         fresh = self.plane.comments(project["id"], issue["id"])
         self.store.set_reply(
             issue["id"],
-            max((c.get("created_at") or "" for c in fresh if c.get("actor") == bot), default=marker),
+            max((c.get("created_at") or "" for c in fresh), default=marker),
             datetime.now(timezone.utc).isoformat(timespec="seconds"),
         )
         log.info("回复了 %s 的评论（%d 字）", seq, len(reply))
@@ -383,6 +403,10 @@ class Worker:
                         seen_updated_at=self.issue_updated_at(project, issue["id"]),
                     )
                     handled += 1
+                finally:
+                    # 工单处理完（成功/跳过/失败都发了评论），把评论水位线推到此刻，
+                    # 避免 reply_to_comments 把自己刚发的交付误当成同事新消息。
+                    self._mark_reply_seen(project["id"], issue["id"])
 
             if self.agent_cfg.get("reply_comments", True):
                 for issue in self.plane.issues(project["id"]):
