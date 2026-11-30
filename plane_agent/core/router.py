@@ -21,6 +21,7 @@ class Route:
     model: Optional[str] = None
     prompt: Optional[str] = None
     enable_thinking: bool = False
+    enable_tools: bool = False
 
 
 def issue_labels(issue: dict, label_names: dict[str, str] | None = None) -> list[str]:
@@ -57,6 +58,7 @@ def parse_routes(cfg: dict) -> list[Route]:
                 model=(r.get("model") or "").strip() or None,
                 prompt=(r.get("prompt") or "").strip() or None,
                 enable_thinking=bool(r.get("enable_thinking", False)),
+                enable_tools=bool(r.get("enable_tools", False)),
             )
         )
     return routes
@@ -80,6 +82,7 @@ def resolve_context(issue: dict, cfg: dict, label_names: dict[str, str] | None =
             if route.prompt:
                 ctx.prompt_template = route.prompt
             ctx.enable_thinking = route.enable_thinking
+            ctx.enable_tools = route.enable_tools
             log.info(
                 "工单 %s 命中路由标签 %s → model=%s prompt=%s",
                 issue.get("name"),

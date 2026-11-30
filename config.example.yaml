@@ -42,6 +42,17 @@ local_model:
 # ---- command 执行器 ----
 command: ""
 
+# ---- 联网搜索（可选；只给开启 enable_tools 的路由用）----
+# API key 强烈建议用环境变量 TAVILY_API_KEY 注入，不要写进本文件。
+# Tavily 免费额度 1000 次/月，无需信用卡：https://tavily.com
+web_search:
+  provider: "tavily"        # 目前仅支持 tavily
+  api_key: ""               # 或留空，用 TAVILY_API_KEY 环境变量
+  search_depth: "basic"     # basic | advanced（advanced 更准但更慢/更贵）
+  max_results: 5
+  result_chars: 500         # 每条结果正文截断长度
+  max_chars: 4000           # 单次回填给模型的总长度上限（保护本地模型上下文）
+
 # ---- 路由规则：标签 → 模型 + prompt 模板 ----
 # 工单命中的标签（含其中一个即命中），按顺序匹配第一条。
 # 未命中任何规则 → 用 llm.default_model + prompts/default.md
@@ -50,6 +61,7 @@ routes:
     model: "qwen/qwen3-8b"
     prompt: "research"
     enable_thinking: false
+    enable_tools: true      # 调研路由允许联网搜索（需配 TAVILY_API_KEY）
   - labels: ["代码", "code", "coding"]
     model: "qwen2.5-coder-7b-instruct"
     prompt: "code"

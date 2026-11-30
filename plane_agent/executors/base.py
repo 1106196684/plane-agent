@@ -23,6 +23,7 @@ class ExecutionContext:
     temperature: float = 0.3
     prompt_template: Optional[str] = None  # prompts/*.md 的路径（相对 prompts 目录）
     enable_thinking: bool = False
+    enable_tools: bool = False              # 是否允许 agentic 工具调用（如联网搜索）
 
 
 class Executor(ABC):

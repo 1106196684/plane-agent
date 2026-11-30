@@ -37,6 +37,8 @@ def chat(
     temperature: float = 0.3,
     timeout: int = 900,
     enable_thinking: bool = False,
+    tools: list[dict] | None = None,
+    tool_choice: str = "auto",
 ) -> dict:
     """调用 /chat/completions，返回原始响应 dict（含 choices / finish_reason）。"""
     payload: dict = {
@@ -48,6 +50,10 @@ def chat(
     # 某些思考型模型（Qwen3 等）支持关闭思考，避免把 token 全烧在 reasoning 上
     if enable_thinking is False:
         payload["enable_thinking"] = False
+    # function calling：把工具定义透传给 provider（LM Studio / OpenAI 兼容端点通用）
+    if tools:
+        payload["tools"] = tools
+        payload["tool_choice"] = tool_choice
     url = base_url.rstrip("/") + "/chat/completions"
     return _request(url, payload, api_key, timeout)
 

@@ -25,6 +25,8 @@ _ENV_MAP = {
     "AGENT_LLM_BASE_URL": ("llm", "base_url"),
     "AGENT_LLM_API_KEY": ("llm", "api_key"),
     "AGENT_MODEL": ("llm", "default_model"),
+    # 联网搜索：key 只走环境变量，绝不写进 config 文件/仓库
+    "TAVILY_API_KEY": ("web_search", "api_key"),
 }
 
 
@@ -59,6 +61,15 @@ def _default_cfg() -> dict:
             "gpu": "max",
         },
         "command": "",
+        # 联网搜索后端（key 走环境变量 TAVILY_API_KEY，不落盘）
+        "web_search": {
+            "provider": "tavily",
+            "api_key": "",
+            "search_depth": "basic",
+            "max_results": 5,
+            "result_chars": 500,
+            "max_chars": 4000,
+        },
         "routes": [],
     }
 

@@ -1,5 +1,23 @@
 # 变更说明
 
+## v0.2.0-alpha · 2026-11-30
+
+联网调研能力：给调研类工单接上 agentic 工具调用循环，本地模型可联网查证。
+
+### 新增
+
+- **联网搜索后端** `tools/web_search.py`：Tavily API，零第三方依赖（urllib），key 只走环境变量 `TAVILY_API_KEY`，不落盘、不进仓库。结果截断到 4000 字保护本地模型上下文；失败/无 key 返回明确降级文本，不抛异常。
+- **agentic tool loop**：`llm.py` 新增 `_chat_with_tools`，模型输出 `web_search` 调用 → 本地执行 → `role=tool` 回填 → 继续，最多 3 轮防死循环。`providers.chat` 支持 `tools` / `tool_choice` 透传。
+- **路由开关** `routes[].enable_tools`：只给「调研」路由开联网，「代码」等其它路由不受影响（coder-7b 无工具调用能力，实测验证）。
+- **research 模板升级**：要求需要查证的事实先搜索、结论标注来源；无结果时如实列入「风险与不确定性」，不编造。
+
+### 实测依据
+
+- 工具调用能力基准 `tests/bench_toolcall.py`：qwen3-8b 正确输出标准 `tool_calls`、判断时机准确、拿到「无结果」后不编造；coder-7b 把 JSON 塞进正文、不理解 tool 角色——据此决定只给调研路由开工具。
+- 零 key 路线（ddgs / DuckDuckGo / Bing 直抓）在当前网络环境实测不可用，故选 Tavily（API 域名可达、免费额度够、输出 LLM-ready）。
+
+> 联网真实端到端验证需 `TAVILY_API_KEY`，配置就绪后补测。
+
 ## v0.1.0-alpha · 2026-11-30
 
 首个可发布版本。面向 Plane 社区版（CE v1.5.x）的自托管 AI 员工框架——安装一个 agent，让它领取指派给自己的工单、按标签路由模型、回填状态、实时更新进度、回复同事评论。

@@ -12,6 +12,7 @@
 - 用一条实时更新的进度评论汇报中间步骤，不刷屏
 - 同事在评论区留言时自动回复（引用式，去重）
 - 四道质量守卫：缺信息不领单、产出过短不标完成、结果被截断翻倍重试、思考型模型空正文报警
+- 联网调研（可选）：调研类工单可通过 agentic tool loop 调用 web_search 联网查证、标注来源（后端 Tavily，key 走环境变量）
 
 ## 架构
 
@@ -28,7 +29,8 @@ plane_agent/
   executors/command.py # 跑本地命令
   executors/demo.py    # 验证链路
   models/gateway.py    # LM Studio 按需加载 / 显存管理
-  models/providers.py  # OpenAI 兼容 provider
+  models/providers.py  # OpenAI 兼容 provider（含 tools 透传）
+  tools/web_search.py  # 联网搜索后端（Tavily，零第三方依赖）
   prompts/*.md         # 任务类型模板（research / code / default）
 ```
 
@@ -58,6 +60,8 @@ plane-agent watch      # 持续轮询
 | `llm.default_model` | 默认模型（未命中路由时用）。LM Studio 里用 `/models` 端点返回的 id，如 `qwen2.5-coder-7b-instruct`、`qwen/qwen3-8b` |
 | `local_model.parallel` | 必须设为 `1`。LM Studio 默认 parallel=4 会让 KV cache ×4 溢出显存，速度掉 4 倍 |
 | `routes` | 标签 → 模型 + prompt 模板的路由规则，顺序匹配第一条 |
+| `routes[].enable_tools` | 该路由是否允许 agentic 工具调用（联网搜索）。只给调研类路由开 |
+| `TAVILY_API_KEY` | 环境变量，联网搜索的 key（不写进 config/仓库）。Tavily 免费 1000 次/月，无需卡 |
 
 **路由示例**（config.example.yaml 已含）
 
@@ -67,6 +71,7 @@ routes:
     model: "qwen/qwen3-8b"
     prompt: "research"
     enable_thinking: false
+    enable_tools: true      # 允许联网搜索（需 TAVILY_API_KEY）
   - labels: ["代码", "code", "coding"]
     model: "qwen2.5-coder-7b-instruct"
     prompt: "code"
@@ -79,11 +84,19 @@ routes:
 - LM Studio 的 `settings.json` 里 `jitModelTTL` 会覆盖 gateway 传的 `--ttl`，以 LM Studio 设置为准。
 - 模型 ID 用 LM Studio `/models` 端点返回的短 id（如 `qwen/qwen3-8b`），不是完整 gguf 文件路径。
 
+## 联网调研
+
+调研类路由开启 `enable_tools` 并配置 `TAVILY_API_KEY` 后，执行器进入 agentic 循环：模型判断需要查证时输出 `web_search` 工具调用 → 本地执行 Tavily 搜索 → 结果以 `role=tool` 回填 → 模型基于结果作答并标注来源，最多 3 轮防死循环。
+
+- 工具调用能力取决于模型：qwen3-8b 实测输出标准 `tool_calls`、拿到结果不编造；coder-7b（代码模型）不会用工具，所以只给调研路由开。
+- 没有 key 或搜索失败时，工具返回明确的降级文本，模型会把事实列入「风险与不确定性」而不是编造。
+- 搜索结果按长度截断，保护本地模型有限的上下文。
+
 ## 已知限制与打磨项
 
 - **Plane CE 无插件体系**，本框架通过 REST API v1 集成，无法作为 Plane 内嵌插件。
 - `md_to_html` 对数字编号列表、紧凑标题渲染不全，报告在 Plane 里可能显示偏平（L2 打磨项）。
-- 本地模型不能联网，调研类任务只能基于工单里给的素材和模型既有知识加工；拿不准的事实会放进「风险与不确定性」。
+- 联网搜索依赖 Tavily（免费额度 1000 次/月）；无 key 时调研任务退回「基于既有知识加工 + 标注待核实」。
 - Plane v1 的 `issue.labels` 返回标签 id 字符串列表，路由通过项目 labels 接口做 id→name 映射（已处理）。
 
 ## 支持的 Plane 版本
