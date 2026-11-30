@@ -5,7 +5,7 @@
 清理无用状态 `Blocked`（纯死配置，从未被代码引用）。
 
 - 移除 `config.py` 的 `blocked_state` 默认值、`worker.py` 的 `self.blocked_state` 读取及注释中的 Blocked 字样、`config.example.yaml` 的示例行；README 状态表/流转图/说明三处同步删除。
-- 事实澄清：`Blocked` 从未接线，EXAMPLE 项目实际未创建该状态；v0.3.0「基础设施」段"额外建 5 个状态"含 Blocked 属当时笔误，实际只需 4 个（`Clarifying`/`Ready for AI`/`AI Developing`/`Human Review`）。历史条目保留原样以存真，以此条为准。
+- 事实澄清：`Blocked` 从未接线，该项目实际未创建该状态；v0.3.0「基础设施」段"额外建 5 个状态"含 Blocked 属当时笔误，实际只需 4 个（`Clarifying`/`Ready for AI`/`AI Developing`/`Human Review`）。历史条目保留原样以存真，以此条为准。
 - 需要暂停某事时，放在 `Backlog` 不拖入 `Ready for AI` 即可，闸门只认后者，无需专门暂停状态。
 - 无功能行为变化；`Clarifying` 保留（有真实置入逻辑，仅 triage 默认关闭）。
 
@@ -36,7 +36,7 @@
 
 ### 基础设施
 
-- 需在 Plane 默认状态（Backlog/Todo/In Progress/Done/Cancelled）之外**额外建 5 个状态**：`Clarifying`(unstarted)、`Ready for AI`(unstarted)、`AI Developing`(started)、`Human Review`(started)、`Blocked`(unstarted)。Backlog 用于租约自愈退回与 fallback（按 group 匹配），Done 用于 `require_ready_gate:false` 兼容模式（按 completed group 匹配），两者是 Plane 默认状态无需另建。本次已在 EXAMPLE 项目建好这 5 个额外状态。
+- 需在 Plane 默认状态（Backlog/Todo/In Progress/Done/Cancelled）之外**额外建 5 个状态**：`Clarifying`(unstarted)、`Ready for AI`(unstarted)、`AI Developing`(started)、`Human Review`(started)、`Blocked`(unstarted)。Backlog 用于租约自愈退回与 fallback（按 group 匹配），Done 用于 `require_ready_gate:false` 兼容模式（按 completed group 匹配），两者是 Plane 默认状态无需另建。本次已在自建项目建好这 5 个额外状态。
 
 ### 验证
 

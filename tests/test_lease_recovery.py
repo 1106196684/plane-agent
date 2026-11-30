@@ -86,7 +86,7 @@ class LeaseTest(unittest.TestCase):
     def test_recover_patches_backlog_and_clears_local_state(self) -> None:
         worker, plane, store = make_worker(datetime.now(timezone.utc))
         store.set_issue(issue_id="issue-1", done=1, seen_updated_at="old")
-        worker.recover_lease({"id": "proj-1", "identifier": "EXAMPLE"}, STARTED, STATES)
+        worker.recover_lease({"id": "proj-1", "identifier": "TEST"}, STARTED, STATES)
 
         # 退回 Todo
         self.assertEqual(len(plane.patched), 1)
@@ -104,7 +104,7 @@ class LeaseTest(unittest.TestCase):
 
         # 模拟 run_once 里对 started 工单的处理分支
         if worker.lease_expired(stale):
-            worker.recover_lease({"id": "proj-1", "identifier": "EXAMPLE"}, stale, STATES)
+            worker.recover_lease({"id": "proj-1", "identifier": "TEST"}, stale, STATES)
 
         self.assertEqual(plane.patched[0][2]["state"], "state-backlog")
         self.assertIsNone(store.get_issue("issue-1"))
