@@ -38,9 +38,40 @@
 
 > 想恢复"指派即自动跑"的旧行为：把 `agent.require_ready_gate` 设为 `false`。
 
-### 需要在 Plane 里建的状态（一次性）
+### 状态说明：5 个新状态各自干嘛
 
-项目要有这 5 个状态（名字必须对得上）：`Clarifying`(unstarted)、`Ready for AI`(unstarted)、`AI Developing`(started)、`Human Review`(started)、`Blocked`(unstarted)。加上原有的 Backlog/Todo/In Progress/Done/Cancelled 即可。
+worker 靠**状态名**（不是看板位置）判断该不该干活，所以下面 5 个状态的名字必须对得上。括号里是建状态时选的 Plane 分组（group），它决定这列在看板上的归类。
+
+| 状态 | group | 谁设的 | 什么时候 / 干嘛用 |
+| --- | --- | --- | --- |
+| **`Ready for AI`** | unstarted | **你手动拖** | 人工闸门。工单指派给 bot 后**不会自动跑**，你必须确认信息齐全、真的想让 AI 干，才把它拖到这里。worker 下一轮只领这个状态的工单。 |
+| **`AI Developing`** | started | worker 自动 | worker 领取时置入，表示"正在干"。同时这里的 `updated_at` 作为租约起点；发进度评论不刷新它。若超时没回填，`AI Developing` 是唯一会被判为"崩溃"并自愈退回的状态。 |
+| **`Human Review`** | started | worker 自动 | 执行成功后置入并**停住**——agent 绝不自己标 Done。你验收满意后手动改成 Done；不满意就改描述或拖回 `Ready for AI` 让它重跑。 |
+| **`Clarifying`** | unstarted | triage 自动（默认关闭） | 分诊发现工单缺关键信息时置入，并发一条评论列出"缺什么"。人补齐描述后工单自动重跑，或直接拖进 `Ready for AI`。**只有你把 `agent.triage_enabled` 打开才会用到**；默认关闭时这个状态一直空着。 |
+| **`Blocked`** | unstarted | **仅你手动用** | 预留的"暂停位"——这事卡住了、先别让 AI 碰。agent 不会自动把工单设成 Blocked，也不会处理处于 Blocked 的工单。等障碍解除，你手动拖回 `Ready for AI` 即可。 |
+
+配合原有的 Plane 默认状态，一条工单的正常流转是：
+
+```
+Backlog / Todo  (你新建、随手记，worker 不碰)
+      │  你确认要交给 AI → 拖到
+      ▼
+Ready for AI  (人工闸门)
+      │  worker 领取 → 自动置
+      ▼
+AI Developing  (执行中；进度评论原地刷新)
+      ├── 成功 ──► Human Review  (你验收 → 自己标 Done)
+      ├── 崩溃超时 ──► 退回 Backlog  (等人重新拖进 Ready for AI)
+      └── 分诊缺信息 ──► Clarifying  (补齐后自动重跑，需开 triage)
+
+Blocked  (你手动标记的暂停位，不参与自动流转)
+```
+
+几个容易踩的点：
+
+- **`Human Review` 虽然 group 是 `started`，但不会被误判成"正在干"**——租约自愈只认 `AI Developing` 这个状态名，停在 Human Review 的工单不会被退回。
+- **`Clarifying` 和 `Blocked` 都不会被 worker 领取执行**。闸门只认 `Ready for AI` 一个状态，其他状态一律不碰——这是为了防止随手记的灵感或卡住的事被误执行。
+- 想恢复"指派即自动跑"的旧行为（不要闸门），把 `agent.require_ready_gate` 设为 `false`：此时 worker 改看 Backlog/Todo，完成直接标 Done，上面这套状态链就不参与了。
 
 ---
 
