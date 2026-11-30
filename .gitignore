@@ -1,0 +1,20 @@
+# 密钥与本地状态，绝不进仓库
+.env
+*.env
+!config.example.yaml
+config.yaml
+config.yml
+config.json
+*.db
+*.sqlite
+*.sqlite3
+*.lock
+*.log
+__pycache__/
+*.pyc
+*.egg-info/
+build/
+dist/
+.venv/
+venv/
+state/

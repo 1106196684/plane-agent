@@ -1,0 +1,133 @@
+"""配置加载：config.yaml / config.json + 环境变量（密钥注入，优先级更高）。
+
+保持零第三方依赖：优先用 PyYAML 读 .yaml；没有 PyYAML 时自动读同目录的
+config.json（标准库 json 即可），或纯环境变量注入。
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+
+try:
+    import yaml  # type: ignore
+except ImportError:  # pragma: no cover - 无 yaml 时回退 JSON
+    yaml = None
+
+
+# 环境变量 → config 路径的映射（用于把密钥从 env 注入到嵌套结构）
+_ENV_MAP = {
+    "PLANE_BASE_URL": ("plane", "base_url"),
+    "PLANE_WORKSPACE_SLUG": ("plane", "workspace_slug"),
+    "PLANE_AGENT_USER_ID": ("plane", "agent_user_id"),
+    "PLANE_AGENT_TOKEN": ("plane", "api_token"),
+    "AGENT_LLM_BASE_URL": ("llm", "base_url"),
+    "AGENT_LLM_API_KEY": ("llm", "api_key"),
+    "AGENT_MODEL": ("llm", "default_model"),
+}
+
+
+def _default_cfg() -> dict:
+    return {
+        "plane": {
+            "base_url": "http://localhost:8080",
+            "workspace_slug": "personal-growth",
+            "agent_user_id": "",
+            "api_token": "",
+        },
+        "agent": {
+            "name": "AI Agent",
+            "project_ids": [],
+            "poll_seconds": 15,
+            "reply_comments": True,
+        },
+        "executor": "llm",
+        "llm": {
+            "base_url": "http://127.0.0.1:1234/v1",
+            "api_key": "lm-studio",
+            "default_model": "qwen2.5-coder-7b-instruct",
+            "max_tokens": 1600,
+            "temperature": 0.3,
+        },
+        "local_model": {
+            "enabled": True,
+            "lms_bin": "",
+            "context_length": 8192,
+            "parallel": 1,
+            "ttl_seconds": 28800,
+            "gpu": "max",
+        },
+        "command": "",
+        "routes": [],
+    }
+
+
+def _deep_merge(base: dict, override: dict) -> dict:
+    for k, v in override.items():
+        if isinstance(v, dict) and isinstance(base.get(k), dict):
+            base[k] = _deep_merge(base[k], v)
+        else:
+            base[k] = v
+    return base
+
+
+def _apply_env(cfg: dict) -> dict:
+    for env_key, (sec, key) in _ENV_MAP.items():
+        val = os.environ.get(env_key)
+        if val:
+            cfg[sec][key] = val
+    return cfg
+
+
+def _resolve_path(path: str | Path | None) -> Path:
+    if path:
+        return Path(path)
+    env = os.environ.get("PLANE_AGENT_CONFIG")
+    if env:
+        return Path(env)
+    # 优先 yaml，其次 json
+    for name in ("config.yaml", "config.yml", "config.json"):
+        p = Path(name)
+        if p.exists():
+            return p
+    return Path("config.yaml")
+
+
+def _read_config(config_path: Path) -> dict:
+    if not config_path.exists():
+        return {}
+    suffix = config_path.suffix.lower()
+    if suffix in (".yaml", ".yml"):
+        if yaml is None:
+            raise RuntimeError(
+                f"读取 {config_path} 需要 PyYAML（pip install pyyaml）。"
+                f"本包零依赖，可用同目录的 config.json 替代，或改用环境变量注入配置。"
+            )
+        with config_path.open(encoding="utf-8") as fh:
+            return yaml.safe_load(fh) or {}
+    # .json 或其它后缀一律按 JSON 读
+    with config_path.open(encoding="utf-8") as fh:
+        return json.load(fh) or {}
+
+
+def load_config(path: str | Path | None = None) -> dict:
+    cfg = _default_cfg()
+    config_path = _resolve_path(path)
+    loaded = _read_config(config_path)
+    cfg = _deep_merge(cfg, loaded)
+    cfg = _apply_env(cfg)
+    return cfg
+
+
+def validate(cfg: dict) -> list[str]:
+    """返回配置缺失项；空列表表示可运行。"""
+    missing = []
+    plane = cfg.get("plane", {})
+    if not plane.get("api_token"):
+        missing.append("plane.api_token（或环境变量 PLANE_AGENT_TOKEN）")
+    if not plane.get("agent_user_id"):
+        missing.append("plane.agent_user_id（bot 成员的 user_id）")
+    if not plane.get("workspace_slug"):
+        missing.append("plane.workspace_slug")
+    return missing

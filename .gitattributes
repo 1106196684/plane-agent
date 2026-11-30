@@ -1,0 +1,9 @@
+# 统一换行符，避免 Windows/Linux 跨平台 diff 噪音
+* text=auto
+*.py text eol=lf
+*.md text eol=lf
+*.yaml text eol=lf
+*.yml text eol=lf
+*.json text eol=lf
+*.toml text eol=lf
+*.bat text eol=crlf

@@ -1,0 +1,39 @@
+"""Executor 抽象基类 —— 插件接口。
+
+加一种任务能力 = 继承 `Executor`、实现 `run()`，然后在 routes 里声明
+「标签 X → 这个 executor + 模型 + prompt」。主程序零改动。
+
+一个 Executor 接收一条工单，返回一段 Markdown 文本作为交付物。
+失败时抛异常，worker 会退回 Backlog 并留注释。
+"""
+
+from __future__ import annotations
+
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from typing import Optional
+
+
+@dataclass
+class ExecutionContext:
+    """executor 需要的运行时上下文。"""
+
+    model: Optional[str] = None          # 覆盖后的模型名
+    max_tokens: int = 1600
+    temperature: float = 0.3
+    prompt_template: Optional[str] = None  # prompts/*.md 的路径（相对 prompts 目录）
+    enable_thinking: bool = False
+
+
+class Executor(ABC):
+    """所有执行器的基类。子类必须提供 `name` 和 `run()`。"""
+
+    name: str = "base"
+
+    def __init__(self, cfg: dict) -> None:
+        self.cfg = cfg
+
+    @abstractmethod
+    def run(self, issue: dict, ctx: ExecutionContext) -> str:
+        """执行工单，返回交付物（Markdown）。失败抛异常。"""
+        raise NotImplementedError

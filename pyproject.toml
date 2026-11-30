@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "plane-agent"
+version = "0.1.0"
+description = "A self-hosted AI worker for Plane Community Edition: picks up assigned issues, routes them by label to local or cloud models, reports progress and replies to comments."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "plane-agent contributors" }]
+keywords = ["plane", "plane-ce", "agent", "llm", "self-hosted", "task-automation"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Topic :: Software Development :: Libraries :: Application Frameworks",
+]
+# 零第三方依赖：只靠标准库，方便在 Windows 计划任务 / 容器里裸跑
+dependencies = []
+
+[project.scripts]
+plane-agent = "plane_agent.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/1106196684/plane-agent"
+Issues = "https://github.com/1106196684/plane-agent/issues"
+
+[tool.setuptools]
+packages = ["plane_agent", "plane_agent.adapter", "plane_agent.core", "plane_agent.executors", "plane_agent.models"]
+
+[tool.setuptools.package-data]
+"plane_agent" = ["prompts/*.md"]

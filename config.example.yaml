@@ -1,0 +1,55 @@
+# plane-agent 配置模板（公开，可提交）
+# 复制为 config.yaml 后填写；密钥建议走环境变量（优先级高于本文件）。
+
+# ---- Plane 连接 ----
+plane:
+  base_url: "http://localhost:8080"
+  workspace_slug: "personal-growth"
+  # bot 成员的 user_id（在 Plane 里给 bot 建号后，用 doctor 里查到的 id 填这里）
+  agent_user_id: ""
+  # API token：建议用环境变量 PLANE_AGENT_TOKEN 注入，不要明文写进 config.yaml
+  api_token: ""
+
+# ---- agent 身份 ----
+agent:
+  name: "AI Agent"
+  # 只处理这些项目（留空 = 全部项目）
+  project_ids: []
+  poll_seconds: 15
+  reply_comments: true
+
+# ---- 执行器（llm | command | demo）----
+executor: "llm"
+
+# ---- llm 执行器（OpenAI 兼容接口）----
+llm:
+  base_url: "http://127.0.0.1:1234/v1"
+  api_key: "lm-studio"
+  # 默认模型；被 routes 里命中的工单会覆盖它
+  default_model: "qwen2.5-coder-7b-instruct"
+  max_tokens: 1600
+  temperature: 0.3
+
+# ---- 本地模型加载（LM Studio 专用，其它 provider 忽略）----
+local_model:
+  enabled: true
+  lms_bin: ""            # 留空自动探测 %USERPROFILE%/.lmstudio/bin/lms.exe
+  context_length: 8192
+  parallel: 1
+  ttl_seconds: 28800     # 用完多久自动从显存弹出
+  gpu: "max"
+
+# ---- command 执行器 ----
+command: ""
+
+# ---- 路由规则：标签 → 模型 + prompt 模板 ----
+# 工单命中的标签（含其中一个即命中），按顺序匹配第一条。
+# 未命中任何规则 → 用 llm.default_model + prompts/default.md
+routes:
+  - labels: ["调研", "research"]
+    model: "qwen3-8b"
+    prompt: "research"
+    enable_thinking: false
+  - labels: ["代码", "code", "coding"]
+    model: "qwen2.5-coder-7b-instruct"
+    prompt: "code"
