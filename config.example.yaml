@@ -39,8 +39,18 @@ local_model:
   ttl_seconds: 28800     # 用完多久自动从显存弹出
   gpu: "max"
 
-# ---- command 执行器 ----
+# ---- command 执行器（高危，默认关闭）----
+# 只有 executor: command 时才会用到。三条硬约束：
+#   1) 不走 shell：工单标题/描述只作为独立参数传入，其中的 ; $(...) 反引号都是普通字符
+#   2) 子进程不继承父进程环境变量：默认只透传 PATH 等白名单变量 + ISSUE_*，拿不到 token/key
+#   3) 程序名不允许使用占位符，工单内容不能决定执行哪个程序
+# 推荐 argv 列表写法（占位符：{title} {desc} {id} {seq}）：
+#   command: ["python", "scripts/handle.py", "--title", "{title}", "--desc", "{desc}"]
+# 也兼容字符串模板：command: "python scripts/handle.py --title \"{title}\""
 command: ""
+command_timeout: 900
+# 需要额外传给子进程的环境变量在这里逐个显式放行（默认空，绝不自动继承）
+command_env_allowlist: []
 
 # ---- 联网搜索（可选；只给开启 enable_tools 的路由用）----
 # API key 强烈建议用环境变量 TAVILY_API_KEY 注入，不要写进本文件。

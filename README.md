@@ -26,7 +26,7 @@ plane_agent/
   core/text.py         # Markdown→HTML、工单描述提取
   executors/base.py    # Executor 抽象基类 = 插件接口
   executors/llm.py     # OpenAI 兼容 /chat/completions
-  executors/command.py # 跑本地命令
+  executors/command.py # 跑本地命令（argv 模式，无 shell，环境变量白名单）
   executors/demo.py    # 验证链路
   models/gateway.py    # LM Studio 按需加载 / 显存管理
   models/providers.py  # OpenAI 兼容 provider（含 tools 透传）
@@ -62,6 +62,9 @@ plane-agent watch      # 持续轮询
 | `routes` | 标签 → 模型 + prompt 模板的路由规则，顺序匹配第一条 |
 | `routes[].enable_tools` | 该路由是否允许 agentic 工具调用（联网搜索）。只给调研类路由开 |
 | `TAVILY_API_KEY` | 环境变量，联网搜索的 key（不写进 config/仓库）。Tavily 免费 1000 次/月，无需卡 |
+| `command` | `executor: command` 时执行的命令。推荐 argv 列表写法，见下方安全边界 |
+| `command_env_allowlist` | 允许显式透传给子进程的额外环境变量名列表，默认空 |
+| `command_timeout` | 子进程超时秒数，默认 900 |
 
 **路由示例**（config.example.yaml 已含）
 
@@ -91,6 +94,24 @@ routes:
 - 工具调用能力取决于模型：qwen3-8b 实测输出标准 `tool_calls`、拿到结果不编造；coder-7b（代码模型）不会用工具，所以只给调研路由开。
 - 没有 key 或搜索失败时，工具返回明确的降级文本，模型会把事实列入「风险与不确定性」而不是编造。
 - 搜索结果按长度截断，保护本地模型有限的上下文。
+
+## 本地命令执行器（安全边界）
+
+`executor: command` 会在你本机执行命令，只应在完全可信的工单流里启用。v0.2.1 起堵死了两个高危点：
+
+- **无 shell 注入**：命令按 argv 解析（`shell=False`），工单的标题/描述/ID 只作为独立参数替换进 `{title}` / `{desc}` / `{id}` / `{seq}`。标题写成 `x"; calc.exe;` 也只是一个字符串参数，不会变成第二条命令。程序名（`argv[0]`）禁止使用占位符。
+- **不泄露密钥**：子进程不再 `os.environ.copy()`，只拿到白名单系统变量（PATH 等）+ `ISSUE_*` + `command_env_allowlist` 里逐个点名的变量。`PLANE_AGENT_TOKEN`、`TAVILY_API_KEY` 不会传给子进程。
+
+推荐列表写法（避免跨平台引号问题）：
+
+```yaml
+executor: command
+command: ["python", "scripts/handle.py", "--title", "{title}", "--desc", "{desc}"]
+command_env_allowlist: []      # 需要什么环境变量就在这里显式加
+command_timeout: 900
+```
+
+字符串写法也兼容：`command: "python scripts/handle.py --title \"{title}\""`。
 
 ## 已知限制与打磨项
 

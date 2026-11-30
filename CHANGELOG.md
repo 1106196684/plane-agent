@@ -1,5 +1,28 @@
 # 变更说明
 
+## v0.2.1-alpha · 2026-11-30
+
+安全修复：堵住 `command` 执行器的远程命令执行与密钥泄露。
+
+### 高危修复
+
+| 问题 | 根因 | 处理 |
+|---|---|---|
+| 恶意工单可执行任意命令 | `subprocess.run(cmd, shell=True)` 且把工单标题/描述 `.format()` 拼进 shell 字符串，任何人建个带恶意标题的工单指派给 bot 就能在本机执行任意命令 | 改 `shell=False`；模板按 argv 解析（列表优先，字符串用 `shlex.split` 兼容），工单内容只作为独立参数替换 `{title}/{desc}/{id}/{seq}`；程序名 `argv[0]` 禁止使用占位符，防止工单决定执行哪个程序 |
+| 子进程继承全部密钥 | `env = os.environ.copy()` 把 `PLANE_AGENT_TOKEN`、`TAVILY_API_KEY` 等全量传给子进程 | 改为环境变量白名单：只透传 PATH/SYSTEMROOT 等系统变量 + `ISSUE_*`；额外变量必须逐名写进 `command_env_allowlist` 显式放行 |
+
+### 其它修复
+
+- `pyproject.toml` 的 `packages` 漏了 `plane_agent.tools`，wheel 安装会缺联网搜索模块——已补上。
+- 标题/描述长度加截断上限（2000 / 12000 字），防止超长工单撑爆命令行。
+
+### 验证
+
+- 新增 `tests/test_command_security.py`：`shell=False`、注入串作为普通参数原样传入、密钥不进子进程环境、程序名占位符被拒、字符串模板解析正确——5 项回归测试全通过。
+- 同类扫描：全仓库仅 `command.py` 存在 `shell=True` / `os.environ.copy()`；`models/gateway.py` 的 `lms` 调用已是 argv 列表 + `shell=False`，无同类问题。
+
+> 当前生产配置 `executor: llm`、`command: ""`，该执行器未启用，漏洞不可达；修复属于启用前的必要加固。
+
 ## v0.2.0-alpha · 2026-11-30
 
 联网调研能力：给调研类工单接上 agentic 工具调用循环，本地模型可联网查证。

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "plane-agent"
-version = "0.1.0"
+version = "0.2.1"
 description = "A self-hosted AI worker for Plane Community Edition: picks up assigned issues, routes them by label to local or cloud models, reports progress and replies to comments."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -35,7 +35,7 @@ Homepage = "https://github.com/1106196684/plane-agent"
 Issues = "https://github.com/1106196684/plane-agent/issues"
 
 [tool.setuptools]
-packages = ["plane_agent", "plane_agent.adapter", "plane_agent.core", "plane_agent.executors", "plane_agent.models"]
+packages = ["plane_agent", "plane_agent.adapter", "plane_agent.core", "plane_agent.executors", "plane_agent.models", "plane_agent.tools"]
 
 [tool.setuptools.package-data]
 "plane_agent" = ["prompts/*.md"]
