@@ -206,6 +206,7 @@ Plane 侧状态是权威，本地 `state/agent.db` 只是去重与历史记录�
 - Plane v1 的 `issue.labels` 返回标签 id 字符串列表，路由通过项目 labels 接口做 id→name 映射（已处理）。
 - **Triage 分诊默认关闭**：`agent.triage_enabled=false`。打开后先观察几天"只出建议"的判断质量，再决定是否让它写 priority/labels；查重是 `difflib` 模糊匹配，不是语义向量。
 - **Plane CE 没有原生"任务完成弹窗"**：只有应用内铃铛红点（需打开 Plane 点开看），本包不提供桌面/网页弹窗。
+- **用轮询而非 webhook（有意选择）**：worker 靠 `watch` 常驻或计划任务每 2 分钟拉一轮工单，不接 webhook。个人本机多在 NAT 后，Plane 回调不到，webhook 要内网穿透、维护成本高；领取时即时发的进度评论已经给了"秒级确认"。代价是工单从建好到被领取最多等一个轮询周期。
 
 ## 支持的 Plane 版本
 

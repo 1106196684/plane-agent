@@ -25,6 +25,13 @@
 - 新增 `tests/test_workflow_upgrade.py`（11 项）：状态名匹配、结论 HTML 转义、可读错误无堆栈、进度首屏确认+原地编辑、triage JSON 解析/校验、闸门开关默认值——全通过。全套 22 项测试通过，`compileall` 通过。
 - 实跑 2 张真实工单：①闸门开启——Backlog 工单 0 评论不碰，拖进 Ready for AI 后走 `AI Developing → Human Review`，结论评论恰好 1 条；②闸门关闭——Backlog 工单直接领取走到 Done（向后兼容）。临时工单已删除。
 
+### REQ-6 决策：采用轮询，不引入 webhook（方案 A）
+
+- 骨架决策，用户拍板选 **A**：保留现有轮询（`poll_seconds`，计划任务每 2 分钟一轮），不新增 webhook 接收器。
+- 理由：个人本机在 NAT 后 Plane 回调不到，webhook 需内网穿透（ngrok/Cloudflare Tunnel）或同机部署接收器，额外基础设施与维护成本对个人自用不划算；REQ-1 的「秒级确认」已由 worker 领取时即时创建进度评论实现；跳过 HMAC 验签 / delivery 幂等去重。
+- 三条不变边界继续遵守：①Plane 只存摘要和链接，详细 trace/模型日志留本地；②人最后拍板——agent 不直接合并、不标 Done（停在 Human Review）、不做不可逆操作；③新能力（尤其 triage 写回）先跑只读建议模式，确认可靠再开写权限。
+- 配置向后兼容：所有新增项均有默认值，老 `config.json` 不改也能跑。
+
 ## v0.2.2-alpha · 2026-11-30
 
 执行中断自愈：worker 崩在「处理中」的工单，下一轮能自己捡起来重跑。
