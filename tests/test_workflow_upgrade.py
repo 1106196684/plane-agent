@@ -18,14 +18,29 @@ from plane_agent.core.worker import (
 
 class FakePlane:
     def __init__(self, states=None):
-        self.comments = []
+        self.added = []  # add_comment 提交的 HTML
         self.edits = []
+        self.deleted = []  # delete_comment 的 comment_id
         self.patches = []
         self._states = states or []
+        self._seq = 0
 
     def add_comment(self, pid, iid, html, parent=None):
-        self.comments.append(html)
-        return "comment-id-12345"
+        self.added.append(html)
+        self._seq += 1
+        return f"comment-id-{self._seq}"
+
+    def comments(self, pid, iid):
+        # 只返回未被删除的评论，形状对齐 Plane API（comment_html/id/created_at）
+        deleted = set(self.deleted)
+        return [
+            {"id": f"comment-id-{i}", "comment_html": h, "created_at": "2026-11-30T00:00:00Z"}
+            for i, h in enumerate(self.added, 1)
+            if f"comment-id-{i}" not in deleted
+        ]
+
+    def delete_comment(self, pid, iid, cid):
+        self.deleted.append(cid)
 
     def edit_comment(self, pid, iid, cid, html):
         self.edits.append(html)
@@ -93,11 +108,11 @@ class TestProgress(unittest.TestCase):
     def test_first_screen_has_confirmation(self):
         plane = FakePlane()
         p = Progress(plane, "p", "i", "TEST-1 测试")
-        self.assertIn("已收到任务", plane.comments[0])
+        self.assertIn("已收到任务", plane.added[0])
         # 原地编辑：add 一次，后续全是 edit
         p.set_steps(["读取", "执行"])
         p.step(0, "done")
-        self.assertEqual(len(plane.comments), 1)
+        self.assertEqual(len(plane.added), 1)
         self.assertGreaterEqual(len(plane.edits), 2)
 
     def test_say_appears_in_render(self):
@@ -171,8 +186,39 @@ class TestProgress(unittest.TestCase):
         self.assertFalse(t1.is_alive(), "心跳线程未退出（疑似死锁）")
         self.assertFalse(t2.is_alive(), "主线程未退出（疑似死锁）")
         self.assertEqual(errors, [])
-        self.assertEqual(len(plane.comments), 1, "并发不应新增独立评论")
+        self.assertEqual(len(plane.added), 1, "并发不应新增独立评论")
         self.assertGreater(len(plane.edits), 0)
+
+    def test_prune_removes_old_progress_only(self):
+        """领取时只删旧进度评论，保留同事评论与交付结论（方案2）。"""
+        plane = FakePlane()
+        # 预置：旧进度评论 ×2 + 同事评论 + 交付结论
+        plane.added = [
+            Progress.MARKER + "<p>🤖 旧进度 · 进度 1/3</p>",
+            "<p>🤖 旧格式进度 · 进度 3/3 · 本条评论会实时更新</p>",
+            "<p>同事：这个数据来源再补充一下</p>",
+            "<p><strong>已完成，请过目</strong></p>",
+        ]
+        Progress(plane, "p", "i", "TEST-1 新任务")
+        self.assertEqual(len(plane.deleted), 2, "只删两条旧进度评论")
+        self.assertIn("comment-id-1", plane.deleted)
+        self.assertIn("comment-id-2", plane.deleted)
+        # 新进度评论已创建，同事评论与结论仍在
+        remaining = plane.comments("p", "i")
+        self.assertTrue(any("同事：" in c["comment_html"] for c in remaining))
+        self.assertTrue(any("已完成，请过目" in c["comment_html"] for c in remaining))
+
+    def test_progress_marker_recognizes_terminal_states(self):
+        """完成/失败态进度评论也要被识别，避免被当成同事新消息回复。"""
+        plane = FakePlane()
+        p = Progress(plane, "p", "i", "TEST-1")
+        p.set_steps(["执行"])
+        p.step(0, "done")
+        done_html = plane.edits[-1]
+        self.assertTrue(Progress.is_progress_html(done_html))
+        # 标记不应出现在纯文本里（用户不可见）
+        from plane_agent.core.text import comment_plain
+        self.assertNotIn(Progress.MARKER, comment_plain({"comment_html": done_html}))
 
 
 class TestTriageJson(unittest.TestCase):

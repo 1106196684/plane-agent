@@ -1,5 +1,15 @@
 # 变更说明
 
+## v0.3.4-alpha · 2026-11-30
+
+进度评论不再堆积：领取新任务时自动清理本工单的旧进度评论。
+
+- **加删除接口**：`PlaneClient.delete_comment()`，走 v1 comment detail 的 DELETE 端点（源码确认支持）。
+- **稳定标记**：进度评论 HTML 前置不可见注释 `<!--plane-agent-progress-->`（`comment_plain` 会剥掉，用户看不到）。`Progress.is_progress_html()` 靠它精确识别，并对改动前的旧格式（🤖 开头 + 进度/完成/中断 + 实时更新）兜底，兼容历史评论。
+- **领取时清理**：`Progress.__init__` 建新评论前先删旧进度评论，保证同时只有一条最新进度；只删进度评论，同事评论与交付结论评论一律保留。扫描/删除失败只告警，不阻断本轮执行。
+- **顺带修潜在回归**：`reply_to_comments` 原来靠"本条评论会实时更新"文案跳过进度评论，v0.3.3 完成态改了 footer 后会漏判、把完成态进度评论当成同事新消息回复。现统一改用 `is_progress_html()` 标记识别进行/完成/失败全态。
+- 新增 `test_prune_removes_old_progress_only` / `test_progress_marker_recognizes_terminal_states`；全套 27 项通过，compileall 通过。用一张历史工单的真实 6 条评论回读验证：识别出 3 条进度、3 条结论零误伤。
+
 ## v0.3.3-alpha · 2026-11-30
 
 进度评论体验优化（P0 修 bug + P1 去时间戳错位），不碰状态闸门与结论逻辑。

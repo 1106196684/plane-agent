@@ -162,3 +162,10 @@ class PlaneClient:
             f"/api/v1/workspaces/{self.slug}/projects/{project_id}/issues/{issue_id}/comments/{comment_id}/",
             body={"comment_html": html},
         )
+
+    def delete_comment(self, project_id: str, issue_id: str, comment_id: str) -> None:
+        """删除一条评论（v1 comment detail 端点支持 DELETE）。"""
+        self._call(
+            "DELETE",
+            f"/api/v1/workspaces/{self.slug}/projects/{project_id}/issues/{issue_id}/comments/{comment_id}/",
+        )

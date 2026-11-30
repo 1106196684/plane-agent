@@ -64,6 +64,10 @@ class Progress:
     全程原地编辑，不新增独立评论。
     """
 
+    # HTML 注释标记：用户不可见（comment_plain 会剥掉），但 API 原始 comment_html 里保留，
+    # 用来精确识别「进度评论」，供领取时清理旧进度评论 + 回复评论时跳过，不依赖易变文案。
+    MARKER = "<!--plane-agent-progress-->"
+
     def __init__(self, plane: PlaneClient, project_id: str, issue_id: str, title: str):
         self.plane = plane
         self.project_id = project_id
@@ -78,8 +82,42 @@ class Progress:
         # started_at 必须在首次 render() 之前初始化；completed_at 在完成态首次渲染时打戳。
         self.started_at = datetime.now()
         self.completed_at: datetime | None = None
+
+        # 领取新任务时清掉本工单此前遗留的旧进度评论，保证同时只有一条最新进度评论。
+        # 只删进度评论（带本类产物特征的），绝不碰同事评论和交付结论评论。
+        self._prune_old_progress()
         self.comment_id = plane.add_comment(project_id, issue_id, self.render())
         log.info("进度评论已创建 %s", self.comment_id[:8])
+
+    @classmethod
+    def is_progress_html(cls, html: str) -> bool:
+        """判断一段评论 HTML 是否为本 agent 的进度评论（新标记 + 旧格式兜底）。"""
+        if cls.MARKER in html:
+            return True
+        # 兼容改动前留下的旧进度评论：标题以 🤖 开头且含进度/完成/中断/实时更新特征。
+        plain = html.replace("<", " <")
+        return (
+            "🤖" in plain
+            and ("进度 " in plain or "处理完成" in plain or "处理中断" in plain)
+            and ("本条评论会实时更新" in plain or "实时更新" in plain or "处理完成" in plain or "处理中断" in plain)
+        )
+
+    def _prune_old_progress(self) -> None:
+        """删除本工单上的旧进度评论；失败只告警，不影响本轮执行。"""
+        try:
+            old = [
+                c for c in self.plane.comments(self.project_id, self.issue_id)
+                if self.is_progress_html(c.get("comment_html") or "")
+            ]
+        except Exception as exc:  # noqa: BLE001
+            log.warning("扫描旧进度评论失败: %s", exc)
+            return
+        for c in old:
+            try:
+                self.plane.delete_comment(self.project_id, self.issue_id, c["id"])
+                log.info("清理旧进度评论 %s", c["id"][:8])
+            except Exception as exc:  # noqa: BLE001
+                log.warning("清理旧进度评论失败 %s: %s", c["id"][:8], exc)
 
     def render(self) -> str:
         icons = {"done": "✅", "doing": "⏳", "fail": "❌", "todo": "⬜"}
@@ -128,7 +166,8 @@ class Progress:
             footer = "<p><em>本条评论会实时更新，无需刷新页面重看历史。</em></p>"
 
         return (
-            f"<p><strong>{headline}</strong></p>"
+            self.MARKER
+            + f"<p><strong>{headline}</strong></p>"
             f"{note}"
             f"<ul>{rows}</ul>"
             f"{footer}"
@@ -567,7 +606,7 @@ class Worker:
             if max(c.get("created_at") or "", c.get("edited_at") or "") > marker
             # 跳过系统自动通知/机器人流水账/进度评论（不管谁发的）
             and not comment_plain(c).startswith("🤖 已由")
-            and "本条评论会实时更新" not in comment_plain(c)
+            and not Progress.is_progress_html(c.get("comment_html") or "")
         ]
         if not new_human:
             return False
@@ -579,7 +618,7 @@ class Worker:
             (max(c.get("created_at") or "", c.get("edited_at") or ""), comment_plain(c))
             for c in comments
             if len(comment_plain(c)) > 80
-            and "本条评论会实时更新" not in comment_plain(c)
+            and not Progress.is_progress_html(c.get("comment_html") or "")
             and not comment_plain(c).startswith("🤖 已由")
             and max(c.get("created_at") or "", c.get("edited_at") or "") <= marker
         ]
