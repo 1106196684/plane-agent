@@ -47,7 +47,7 @@ command: ""
 # 未命中任何规则 → 用 llm.default_model + prompts/default.md
 routes:
   - labels: ["调研", "research"]
-    model: "qwen3-8b"
+    model: "qwen/qwen3-8b"
     prompt: "research"
     enable_thinking: false
   - labels: ["代码", "code", "coding"]

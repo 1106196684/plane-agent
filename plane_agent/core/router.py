@@ -23,11 +23,23 @@ class Route:
     enable_thinking: bool = False
 
 
-def issue_labels(issue: dict) -> list[str]:
-    """工单命中的标签名列表（大小写不敏感去重）。"""
+def issue_labels(issue: dict, label_names: dict[str, str] | None = None) -> list[str]:
+    """工单命中的标签名列表（大小写不敏感去重）。
+
+    Plane v1 的 issue.labels 返回的是标签 id 字符串列表（不是对象列表），
+    所以需要 label_names（id → name）来还原名字。兼容两种形式：
+    - 字符串 id：查 label_names 映射，映射不到就回退用 id 本身
+    - 对象：直接取 .name
+    """
     out: list[str] = []
+    names = label_names or {}
     for lb in issue.get("labels") or []:
-        name = (lb.get("name") or "").strip()
+        if isinstance(lb, str):
+            name = names.get(lb, lb).strip()
+        elif isinstance(lb, dict):
+            name = (lb.get("name") or "").strip()
+        else:
+            continue
         if name and name not in out:
             out.append(name)
     return out
@@ -50,7 +62,7 @@ def parse_routes(cfg: dict) -> list[Route]:
     return routes
 
 
-def resolve_context(issue: dict, cfg: dict) -> ExecutionContext:
+def resolve_context(issue: dict, cfg: dict, label_names: dict[str, str] | None = None) -> ExecutionContext:
     """返回这条工单的执行上下文（模型 + prompt + 是否关思考）。"""
     llm_cfg = cfg.get("llm", {})
     ctx = ExecutionContext(
@@ -60,7 +72,7 @@ def resolve_context(issue: dict, cfg: dict) -> ExecutionContext:
         enable_thinking=False,
     )
 
-    labels = {x.casefold() for x in issue_labels(issue)}
+    labels = {x.casefold() for x in issue_labels(issue, label_names)}
     for route in parse_routes(cfg):
         if any(x.casefold() in labels for x in route.labels):
             if route.model:

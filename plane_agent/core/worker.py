@@ -113,6 +113,20 @@ class Worker:
         self.store = store
         self.agent_cfg = cfg.get("agent", {})
         self.bot_id = cfg["plane"]["agent_user_id"]
+        self._label_cache: dict[str, dict[str, str]] = {}
+
+    def _label_names(self, project: dict) -> dict[str, str]:
+        """项目标签 id → name 映射（缓存，避免每条工单都拉一次）。"""
+        pid = project["id"]
+        if pid not in self._label_cache:
+            mapping: dict[str, str] = {}
+            try:
+                for lb in self.plane.labels(pid):
+                    mapping[lb["id"]] = lb.get("name", "")
+            except Exception as exc:  # noqa: BLE001
+                log.warning("拉取项目标签失败: %s", exc)
+            self._label_cache[pid] = mapping
+        return self._label_cache[pid]
 
     # ---- 单条工单 ----
 
@@ -150,7 +164,8 @@ class Worker:
             log.info("状态 → %s", in_progress["name"])
 
         # 路由：决定 executor 用哪个模型 / prompt
-        ctx: ExecutionContext = router.resolve_context(issue, self.cfg)
+        label_names = self._label_names(project)
+        ctx: ExecutionContext = router.resolve_context(issue, self.cfg, label_names)
         executor = get_executor(self.cfg.get("executor", "llm"), self.cfg)
 
         progress.step(1, "doing")

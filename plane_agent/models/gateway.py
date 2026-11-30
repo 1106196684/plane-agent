@@ -59,8 +59,20 @@ def model_loaded(lms: Path, model: str) -> bool:
         return False
 
 
+def unload_all(lms: Path) -> None:
+    """卸载所有已加载模型，释放显存。"""
+    try:
+        _lms_run(lms, ["unload", "--all"], timeout=120)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("lms unload --all 失败: %s", exc)
+
+
 def ensure_model(cfg: dict, model: str) -> bool:
-    """确保 model 已加载进显存。未启用本地加载或非本地 endpoint 时直接返回 True。"""
+    """确保 model 已加载进显存。未启用本地加载或非本地 endpoint 时直接返回 True。
+
+    关键：加载目标模型前先卸载其它已加载模型。8GB 显存装不下两个 7-8B 模型，
+    lms load 不会自动卸载旧模型，叠加会触发 OOM/CPU offload。
+    """
     lm_cfg = cfg.get("local_model", {})
     if not lm_cfg.get("enabled", True):
         return True
@@ -71,11 +83,14 @@ def ensure_model(cfg: dict, model: str) -> bool:
     if model_loaded(lms, model):
         return True
 
+    # 目标模型未加载 → 先卸载所有其它模型，再加载目标，保证单模型驻留
+    unload_all(lms)
+
     context = int(lm_cfg.get("context_length", 8192))
     parallel = int(lm_cfg.get("parallel", 1))
     ttl = int(lm_cfg.get("ttl_seconds", 28800))
     gpu = lm_cfg.get("gpu", "max")
-    log.info("model %s 未加载，lms load (--gpu %s --parallel %d --ttl %d)", model, gpu, parallel, ttl)
+    log.info("model %s 未加载，先卸载旧模型再 lms load (--gpu %s --parallel %d --ttl %d)", model, gpu, parallel, ttl)
     try:
         load = _lms_run(
             lms,
