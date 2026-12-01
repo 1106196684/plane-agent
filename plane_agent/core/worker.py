@@ -442,11 +442,15 @@ class Worker:
         ctx: ExecutionContext = router.resolve_context(issue, self.cfg, label_names)
         # ADV-3：给工具执行器注入运行时（Plane 连接 + 当前工单/项目/状态）。
         # 只有开启工具的路由会用；不开启时这段只是挂个 dict，零副作用。
+        # OPT-5：重跑时读回该工单最近一次三段式摘要，注入 user message 前置段落。
+        memory_window = max(1, int(self.agent_cfg.get("memory_window", 5)))
         ctx.runtime = {
             "plane": self.plane,
             "issue": issue,
             "project": project,
             "states": states,
+            "memory_summary": self.store.latest_memory(issue["id"]),
+            "memory_window": memory_window,
         }
         executor = get_executor(self.cfg.get("executor", "llm"), self.cfg)
 
@@ -482,6 +486,12 @@ class Worker:
                 issue["id"], ctx.model or "", ctx.prompt_template or "", "ok", len(output), elapsed_ms
             )
             self._log_execution_events(issue["id"], run_id, ctx, "ok", elapsed_ms, prompt_ver)
+            # OPT-5：执行后写三段式摘要（失败只告警、不阻断主流程）。
+            from .memory import build_summary
+
+            summary = build_summary(issue, output)
+            self.store.save_memory(issue["id"], summary["overview"], summary["steps"],
+                                   summary["todos"], memory_window)
         except Exception as exc:  # noqa: BLE001
             elapsed_ms = int((time.monotonic() - started) * 1000)
             run_id = self.store.log_run(
@@ -489,6 +499,12 @@ class Worker:
                 elapsed_ms, error_kind=error_kind_of(exc),
             )
             self._log_execution_events(issue["id"], run_id, ctx, "error", elapsed_ms, prompt_ver, err=readable_error(exc))
+            # OPT-5：失败也留一条摘要，供下次重跑参考。
+            from .memory import build_summary
+
+            summary = build_summary(issue, "", error=readable_error(exc))
+            self.store.save_memory(issue["id"], summary["overview"], summary["steps"],
+                                   summary["todos"], memory_window)
             progress.step(1, "fail")
             # REQ-5：失败评论不贴堆栈，只给用户能看懂的原因 + 下一步。
             self.plane.add_comment(

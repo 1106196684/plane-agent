@@ -1,5 +1,16 @@
 # 变更说明
 
+## v0.5.4-alpha · 2026-12-01
+
+第三轮改造 OPT-5：记忆分层与上下文压缩——重跑时带历史，但不塞全量、不引向量库。
+
+- **memory 表**：`id/issue_id/overview/steps/todos/created_at`，含 issue_id 索引，老库自动建表；`save_memory` 每 run 插一条三段式摘要，超 `agent.memory_window`（默认 5）淘汰同工单最旧的；写入失败只告警不阻断。`latest_memory` 读最新一条，字段缺失给空串默认值。
+- **三段式摘要** `core/memory.py::build_summary`：overview（标题+描述首段+结果状态）、steps（产出列表行，限 10 条）、todos（待确认/待定/TODO 行）。纯确定性规则，不调 LLM（本地 8B 多跑一次摘要延迟不划算）。
+- **规则压缩** `compress_body`：正文超 4000 字时保留头 1 段 + 尾 9 段，中间替换为省略标记 + 高频关键词（确定性，不用分词库）。只用于生成摘要，不改 `issue_to_text` 对当前工单的处理。
+- **重跑注入**：worker 领取时读回 `latest_memory` 注入 `ctx.runtime`，`LLMExecutor.run` 把它渲染成"此前的处理记录"前置段落放进 user message。执行成功后写摘要、失败也写（error 进 overview），供下次重跑参考。
+- **search_history 工具未新增**：需求标注"必要时"，当前 `read_issue` + OPT-4 的 `trace` 命令已覆盖历史查阅场景，不擅自加骨架级工具。
+- 新增 `tests/test_memory.py` 12 项（含 LLM 注入验证）；全套 85 项通过，评测集 10/10。config.example.yaml 补 `memory_window`。
+
 ## v0.5.3-alpha · 2026-12-01
 
 第三轮改造 OPT-4：事件日志 + trace 命令——排障从"靠猜"变成"可 backtrack"。

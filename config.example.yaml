@@ -46,6 +46,9 @@ agent:
   max_run_seconds: 900      # 单次执行墙钟上限 15 分钟，触顶收敛
   max_state_mismatches: 2   # 状态回读连续不符 2 次转 needs_human，停止自动重试
 
+  # ---- 记忆分层（OPT-5）----
+  memory_window: 5          # 同一工单保留最近 N 条三段式摘要，重跑时注入最新一条
+
   # ---- 心跳：长任务期间每 N 秒更新一次进度评论（原地编辑，不刷屏）----
   heartbeat_seconds: 60
 

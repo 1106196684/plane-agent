@@ -52,12 +52,21 @@ class LLMExecutor(Executor):
             log.warning("路由开启了 tools 但未配置 TAVILY_API_KEY，搜索会返回降级提示")
         runtime = ctx.runtime or {}
 
+        # OPT-5：同工单重跑时把三段式摘要前置注入（不塞全量历史）。
+        from ..core.memory import memory_prompt_block
+
+        memory_block = memory_prompt_block(
+            runtime.get("memory_summary") if runtime else None,
+            runtime.get("memory_window", 5) if runtime else 5,
+        )
         for attempt in range(2):
             messages = [
                 {"role": "system", "content": system},
                 {
                     "role": "user",
-                    "content": f"工单标题：{issue['name']}\n\n工单描述：\n{issue_to_text(issue)}",
+                    "content": (
+                        f"{memory_block}工单标题：{issue['name']}\n\n工单描述：\n{issue_to_text(issue)}"
+                    ),
                 },
             ]
             choice, tool_rounds = self._chat_with_tools(

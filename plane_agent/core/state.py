@@ -64,6 +64,15 @@ CREATE TABLE IF NOT EXISTS events (
     created_at  TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id);
+CREATE TABLE IF NOT EXISTS memory (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    issue_id    TEXT NOT NULL,
+    overview    TEXT NOT NULL DEFAULT '',
+    steps       TEXT NOT NULL DEFAULT '',
+    todos       TEXT NOT NULL DEFAULT '',
+    created_at  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_memory_issue ON memory(issue_id);
 """
 
 
@@ -350,6 +359,47 @@ class StateStore:
             rows = [dict(zip([c[0] for c in cur.description], r)) for r in cur.fetchall()]
             return list(reversed(rows))  # 最近 N 条也按时间正序展示
         return [dict(zip([c[0] for c in cur.description], r)) for r in cur.fetchall()]
+
+    # ---- memory（OPT-5）----
+
+    def save_memory(
+        self, issue_id: str, overview: str, steps: str, todos: str, window: int = 5
+    ) -> None:
+        """写入一条三段式摘要；同工单超过 window 条时淘汰最旧的。写入失败不阻断。"""
+        try:
+            with self._write_tx():
+                self._conn.execute(
+                    "INSERT INTO memory (issue_id, overview, steps, todos, created_at) "
+                    "VALUES (?, ?, ?, ?, datetime('now'))",
+                    (issue_id, str(overview)[:4000], str(steps)[:4000], str(todos)[:2000]),
+                )
+                rows = self._conn.execute(
+                    "SELECT id FROM memory WHERE issue_id=? ORDER BY id DESC "
+                    "LIMIT -1 OFFSET ?",
+                    (issue_id, max(1, window)),
+                ).fetchall()
+                if rows:
+                    self._conn.executemany(
+                        "DELETE FROM memory WHERE id=?", [(r[0],) for r in rows]
+                    )
+        except Exception as exc:  # noqa: BLE001
+            import logging
+
+            logging.getLogger("plane-agent").warning("记忆写入失败: %s", exc)
+
+    def latest_memory(self, issue_id: str) -> dict | None:
+        """读回该工单最新一条摘要；字段缺失时给默认值。"""
+        row = self._conn.execute(
+            "SELECT overview, steps, todos FROM memory WHERE issue_id=? "
+            "ORDER BY id DESC LIMIT 1", (issue_id,)
+        ).fetchone()
+        if not row:
+            return None
+        return {
+            "overview": row[0] or "",
+            "steps": row[1] or "",
+            "todos": row[2] or "",
+        }
 
     def recent_runs(self, limit: int = 20) -> list[dict]:
         cur = self._conn.execute("SELECT * FROM runs ORDER BY id DESC LIMIT ?", (limit,))
