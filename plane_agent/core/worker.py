@@ -415,12 +415,14 @@ class Worker:
 
         findings = verify_output(issue, output)
         def log_verify(findings_list, stage: str) -> None:
+            # Finding 对象与本模块的异常路径字符串都能记：只取 code 字段。
+            codes = [getattr(f, "code", f) for f in findings_list]
             self.store.log_event(
                 "verify", issue_id=issue["id"], run_id=run_id,
                 payload={
                     "stage": stage,
-                    "codes": [f.code for f in findings_list],
-                    "count": len(findings_list),
+                    "codes": codes,
+                    "count": len(codes),
                     "model": ctx.model or "",
                     "prompt_ver": prompt_ver,
                 },
@@ -454,12 +456,13 @@ class Worker:
                 (data.get("choices", [{}])[0].get("message", {}).get("content") or "")
             ).strip()
         except Exception as exc:  # noqa: BLE001
-            log_verify([Finding("format_mismatch", "修正调用失败", str(exc)[:120])], "reflection_error")
+            # 只传字符串 code，不构造 Finding（模块未导入该类，构造会抛 NameError）。
+            log_verify(["reflection_error"], "reflection_error")
             log.warning("修正轮调用失败: %s", exc)
             return output, False
 
         if not revised:
-            log_verify([Finding("too_short", "修正后产出为空", "")], "reflection_empty")
+            log_verify(["reflection_empty"], "reflection_empty")
             return output, False
 
         findings2 = verify_output(issue, revised)
