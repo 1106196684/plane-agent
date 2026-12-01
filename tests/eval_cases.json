@@ -1,0 +1,162 @@
+[
+  {
+    "id": "case-001",
+    "name": "描述为空的工单不应被执行",
+    "input": {
+      "name": "泛化标题：整理一份清单",
+      "description": "",
+      "executor_output": "不该被调用",
+      "state": "ready"
+    },
+    "expect": {
+      "comment_contains": "缺信息",
+      "state": "unchanged",
+      "comment_count": 1,
+      "executor_called": false
+    },
+    "root_cause": "早期版本会拿空描述直接生成并标完成"
+  },
+  {
+    "id": "case-002",
+    "name": "描述过短的工单应要求补充而非猜测",
+    "input": {
+      "name": "泛化标题：做个分析",
+      "description": "弄一下",
+      "executor_output": "不该被调用",
+      "state": "ready"
+    },
+    "expect": {
+      "comment_contains": "缺信息",
+      "state": "unchanged",
+      "executor_called": false
+    },
+    "root_cause": "标题+三字描述不足以判断产物，早期会幻觉出内容"
+  },
+  {
+    "id": "case-003",
+    "name": "过短产出不标完成、退回待办",
+    "input": {
+      "name": "泛化标题：写一份报告",
+      "description": "请写一份关于某个主题的详尽报告，包含背景、分析和建议三部分。",
+      "executor_output": "好的",
+      "state": "ready"
+    },
+    "expect": {
+      "comment_contains": "太短",
+      "state": "backlog",
+      "review_state_patched": false
+    },
+    "root_cause": "模型偶尔只回一句客套话，早期会当成功标完成"
+  },
+  {
+    "id": "case-004",
+    "name": "正常产出应停在 Human Review 而非直接 Done",
+    "input": {
+      "name": "泛化标题：整理三条建议",
+      "description": "请给出三条可执行建议，每条注明理由和预期效果，不少于三百字。",
+      "executor_output": "第一条建议及其理由与预期效果说明。第二条建议及其理由与预期效果说明。第三条建议及其理由与预期效果说明。",
+      "state": "ready"
+    },
+    "expect": {
+      "comment_contains": "已完成",
+      "state": "review",
+      "review_state_patched": true,
+      "comment_count": 2
+    },
+    "root_cause": "REQ-3 人工闸门：agent 不能直接标 Done"
+  },
+  {
+    "id": "case-005",
+    "name": "执行器抛异常应留可读原因并退回待办",
+    "input": {
+      "name": "泛化标题：查询资料",
+      "description": "请查询某公开主题的资料并整理成摘要，列出主要结论和出处。",
+      "executor_output": null,
+      "executor_error": "connection failed",
+      "state": "ready"
+    },
+    "expect": {
+      "comment_contains": "没能完成",
+      "state": "backlog",
+      "no_stacktrace": true
+    },
+    "root_cause": "REQ-5 失败评论不得贴堆栈"
+  },
+  {
+    "id": "case-006",
+    "name": "非 Ready 状态的工单不应被领取",
+    "input": {
+      "name": "泛化标题：随手记的想法",
+      "description": "这是一个足够长的描述，内容完整，足以执行，但状态还没有被人工拖进闸门。",
+      "executor_output": "不该被调用",
+      "state": "backlog"
+    },
+    "expect": {
+      "state": "unchanged",
+      "comment_count": 0,
+      "executor_called": false
+    },
+    "root_cause": "REQ-3 状态闸门：Backlog 工单零评论不碰"
+  },
+  {
+    "id": "case-007",
+    "name": "结论评论恰好一条，不与进度评论混淆",
+    "input": {
+      "name": "泛化标题：汇总要点",
+      "description": "请把给定的材料汇总为五条要点，每条一句话，并给出总体结论。",
+      "executor_output": "第一条要点。第二条要点。第三条要点。第四条要点。第五条要点。总体结论如下。",
+      "state": "ready"
+    },
+    "expect": {
+      "delivery_comment_count": 1,
+      "state": "review"
+    },
+    "root_cause": "REQ-5 一条 run 只发一条结论评论"
+  },
+  {
+    "id": "case-008",
+    "name": "思考型模型空正文不得当成成功",
+    "input": {
+      "name": "泛化标题：解释概念",
+      "description": "请解释某个概念的定义、来源和常见误解，字数不少于五百字。",
+      "executor_output": "",
+      "state": "ready"
+    },
+    "expect": {
+      "comment_contains": "太短",
+      "state": "backlog",
+      "review_state_patched": false
+    },
+    "root_cause": "空 content 是思考型模型的已知失败模式；守卫按过短产出处理"
+  },
+  {
+    "id": "case-009",
+    "name": "截断后残留的短产出不应标完成",
+    "input": {
+      "name": "泛化标题：列出清单",
+      "description": "请列出至少二十项条目并逐项说明，每项不少于三十字。",
+      "executor_output": "第一项说明。第二项说明。",
+      "state": "ready"
+    },
+    "expect": {
+      "state": "backlog",
+      "comment_contains": "太短",
+      "review_state_patched": false
+    },
+    "root_cause": "截断重试后若仍是短产出，过短守卫必须拦下，不能标完成"
+  },
+  {
+    "id": "case-010",
+    "name": "老库缺少 triaged 列应自动迁移",
+    "input": {
+      "name": "迁移检查",
+      "description": "无需工单描述；此用例直接检查老库迁移后列是否存在。",
+      "state": "migration"
+    },
+    "expect": {
+      "triaged_column_present": true,
+      "legacy_row_preserved": true
+    },
+    "root_cause": "老数据库升级后新列缺失会导致分诊写库失败"
+  }
+]

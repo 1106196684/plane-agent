@@ -20,7 +20,7 @@ import traceback
 from datetime import datetime, timezone
 from pathlib import Path
 
-from ..adapter.plane import PlaneClient
+from ..adapter.plane import PlaneClient, PlaneError
 from ..executors import get_executor
 from ..executors.base import ExecutionContext
 from ..models import gateway
@@ -260,6 +260,20 @@ def readable_error(exc: Exception) -> str:
     return "执行时遇到了一个内部错误。完整信息已记在本地日志，不会贴到工单里。"
 
 
+def error_kind_of(exc: Exception) -> str:
+    """ADV-2：把异常归类，供 runs.error_kind 统计「哪类失败最多」。"""
+    if isinstance(exc, SkipIssue):
+        return "skip"
+    if isinstance(exc, PlaneError):
+        return "plane"
+    name = type(exc).__name__.casefold()
+    if "llm" in name or "openai" in name or "provider" in name:
+        return "llm"
+    if "timeout" in name:
+        return "timeout"
+    return "other"
+
+
 def _outbox_error(exc: Exception) -> str:
     """outbox 发送失败的可读原因——这里的对象是 Plane 服务，不是本地模型。"""
     from ..adapter.plane import PlaneError
@@ -389,7 +403,10 @@ class Worker:
             self.store.log_run(issue["id"], ctx.model or "", ctx.prompt_template or "", "ok", len(output), elapsed_ms)
         except Exception as exc:  # noqa: BLE001
             elapsed_ms = int((time.monotonic() - started) * 1000)
-            self.store.log_run(issue["id"], ctx.model or "", ctx.prompt_template or "", "error", 0, elapsed_ms)
+            self.store.log_run(
+                issue["id"], ctx.model or "", ctx.prompt_template or "", "error", 0,
+                elapsed_ms, error_kind=error_kind_of(exc),
+            )
             progress.step(1, "fail")
             # REQ-5：失败评论不贴堆栈，只给用户能看懂的原因 + 下一步。
             self.plane.add_comment(

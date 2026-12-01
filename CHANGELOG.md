@@ -1,5 +1,14 @@
 # 变更说明
 
+## v0.4.1-alpha · 2026-12-01
+
+ADV-2：失败驱动的回归评测集（错题本），断言最终可观测状态、不采信 agent 自述。
+
+- **评测集** `tests/eval_cases.json`：10 条泛化案例（描述为空/过短、过短产出、闸门、异常、Human Review 终态、单条结论、空正文、截断残留、老库迁移），全部来自 CHANGELOG 已记录的真实坑，无真实人名/项目名/私人工单内容。
+- **runner** `tests/eval_agent.py`：独立脚本（不混进 unittest），用 fake Plane/Store/Executor 跑 `handle_issue` 或 `run_once`，只断言最终状态（评论内容/数量、状态 patch、executor 是否被调用、评论无堆栈）。输出 `N/M passed` + 失败差异，退出码 0/1；`--draft` 打印实际行为供固化新案例。当前 10/10 通过。
+- **失败分类** `runs.error_kind`：`StateStore` 建库时给老库自动 `ALTER TABLE` 补列；`log_run` 加可选 `error_kind`；worker 异常分支按 `error_kind_of()` 分类（skip/plane/llm/timeout/other）写入，便于日后统计哪类失败最多。`recent_runs` 改为按 `cursor.description` 动态取列，避免加列后丢字段。
+- 新增 `TestErrorKind` 2 项；全套 37 项通过。
+
 ## v0.4.0-alpha · 2026-12-01
 
 ADV-1：SQLite 四件套 + outbox 幂等，堵住"通知 Plane 到一半崩了"导致卡单/重复执行。

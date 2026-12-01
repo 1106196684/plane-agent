@@ -14,7 +14,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from plane_agent.adapter.plane import PlaneClient, PlaneError  # noqa: E402
 from plane_agent.core.state import StateStore  # noqa: E402
-from plane_agent.core.worker import Worker  # noqa: E402
+from plane_agent.core.worker import Worker, error_kind_of  # noqa: E402
+from plane_agent.core.worker import SkipIssue  # noqa: E402
 
 
 def new_store() -> StateStore:
@@ -113,6 +114,29 @@ class TestOutboxIdempotency(unittest.TestCase):
         counts = store.outbox_counts()
         self.assertEqual(counts.get("dead"), 1)
         self.assertEqual(len(plane.comments_added), 0)
+
+
+class TestErrorKind(unittest.TestCase):
+    def test_classification(self):
+        self.assertEqual(error_kind_of(SkipIssue("low_quality")), "skip")
+        self.assertEqual(error_kind_of(PlaneError("HTTP 500", status=500)), "plane")
+        self.assertEqual(error_kind_of(RuntimeError("boom")), "other")
+
+    def test_old_runs_table_gets_error_kind_column(self):
+        import sqlite3
+        db = Path(tempfile.mkdtemp()) / "old.db"
+        conn = sqlite3.connect(str(db))
+        conn.execute(
+            "CREATE TABLE runs (id INTEGER PRIMARY KEY AUTOINCREMENT, issue_id TEXT, "
+            "model TEXT, prompt TEXT, status TEXT, output_len INTEGER, "
+            "elapsed_ms INTEGER, created_at TEXT)"
+        )
+        conn.commit(); conn.close()
+        store = StateStore(db)
+        cols = [r[1] for r in store._conn.execute("PRAGMA table_info(runs)")]
+        self.assertIn("error_kind", cols)
+        store.log_run("i-1", "m", "p", "error", 0, 100, error_kind="plane")
+        self.assertEqual(store.recent_runs()[0]["error_kind"], "plane")
 
 
 class TestRetryAfter(unittest.TestCase):

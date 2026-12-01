@@ -72,6 +72,11 @@ class StateStore:
         if "triaged" not in cols:
             self._conn.execute("ALTER TABLE issues ADD COLUMN triaged INTEGER NOT NULL DEFAULT 0")
             self._conn.commit()
+        # 向后兼容：老库没有 error_kind 列就补上（ADV-2 失败分类统计）
+        run_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(runs)").fetchall()}
+        if "error_kind" not in run_cols:
+            self._conn.execute("ALTER TABLE runs ADD COLUMN error_kind TEXT")
+            self._conn.commit()
 
     @contextlib.contextmanager
     def _write_tx(self):
@@ -220,19 +225,21 @@ class StateStore:
 
     # ---- runs ----
 
-    def log_run(self, issue_id: str, model: str, prompt: str, status: str, output_len: int, elapsed_ms: int) -> None:
+    def log_run(
+        self, issue_id: str, model: str, prompt: str, status: str,
+        output_len: int, elapsed_ms: int, error_kind: str = "",
+    ) -> None:
         with self._write_tx():
             self._conn.execute(
-                "INSERT INTO runs (issue_id, model, prompt, status, output_len, elapsed_ms, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, datetime('now'))",
-                (issue_id, model, prompt, status, output_len, elapsed_ms),
+                "INSERT INTO runs (issue_id, model, prompt, status, output_len, elapsed_ms, error_kind, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))",
+                (issue_id, model, prompt, status, output_len, elapsed_ms, error_kind or None),
             )
 
     def recent_runs(self, limit: int = 20) -> list[dict]:
-        rows = self._conn.execute(
-            "SELECT * FROM runs ORDER BY id DESC LIMIT ?", (limit,)
-        ).fetchall()
-        return [dict(zip(["id", "issue_id", "model", "prompt", "status", "output_len", "elapsed_ms", "created_at"], r)) for r in rows]
+        cur = self._conn.execute("SELECT * FROM runs ORDER BY id DESC LIMIT ?", (limit,))
+        cols = [c[0] for c in cur.description]
+        return [dict(zip(cols, r)) for r in cur.fetchall()]
 
     # ---- replies ----
 
