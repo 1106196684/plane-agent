@@ -19,7 +19,7 @@ MAX_TOOL_ROUNDS = 3  # agentic 循环上限，防止模型反复调工具死循�
 # 通用 system prompt（迁移自原 agent_worker 的硬规则，逐字保留约束）
 DEFAULT_SYSTEM = (
     "你是团队的执行助理。收到工单后直接交付成品，不要给方法论建议，"
-    "不要出现「可以这样整理」「建议你先分类」这类元话语。\n"
+    "不要出现「可以这样整理」「建议你先分类」这类元话语。\n\n"
     "规则：\n"
     "1. 工单要几条就给几条，要什么字段就按什么字段，数量不够或漏项都算失败。\n"
     "2. 工单里若给了格式、结构或示例，逐字遵循，不要自创版式。\n"
@@ -230,26 +230,32 @@ class LLMExecutor(Executor):
                         })
 
                 calls_made += 1
-                # OPT-3 步骤级：同一工具连续同类失败达 2 次 → 收敛（日志标级）。
-                # 参数错误走下方 ADV-3 的 fail-loud 语义；这里管执行失败。
+                # OPT-3 步骤级：同一工具连续同类失败（执行失败或参数错误）达 2 次
+                # → 记熔断日志 + error 事件，trace 里能看到是哪一类错误。
+                # exec 走收敛；args 保留 ADV-3 的 fail-loud（抛 LLMError），
+                # 不改变停止语义，避免让模型基于坏参数给出结论。
                 kind = "exec" if exec_failed else ("args" if call_bad_args else "")
                 if kind:
                     key = (name, kind)
                     consecutive_errors[key] = consecutive_errors.get(key, 0) + 1
-                    if kind == "exec" and consecutive_errors[key] >= 2:
+                    if consecutive_errors[key] >= 2:
                         log.error(
-                            "熔断[步骤级] 工具 %s 连续 %d 次执行失败，强制收敛",
+                            "熔断[步骤级] 工具 %s 连续 %d 次%s失败，%s",
                             name, consecutive_errors[key],
+                            ("执行" if kind == "exec" else "参数"),
+                            ("强制收敛" if kind == "exec" else "fail loud"),
                         )
                         emit("error", {
                             "kind": "step", "tool": name,
                             "consecutive": consecutive_errors[key],
+                            "error_kind": kind,
                         })
-                        messages.append({
-                            "role": "tool", "tool_call_id": call_id, "name": name, "content": result,
-                        })
-                        step_fused = True
-                        break
+                        if kind == "exec":
+                            messages.append({
+                                "role": "tool", "tool_call_id": call_id, "name": name, "content": result,
+                            })
+                            step_fused = True
+                            break
                 else:
                     for k in [k for k in consecutive_errors if k[0] == name]:
                         consecutive_errors[k] = 0

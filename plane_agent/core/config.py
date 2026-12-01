@@ -60,6 +60,14 @@ def _default_cfg() -> dict:
             "triage_duplicate_mode": "fuzzy",
             # ---- 心跳（REQ-4）----
             "heartbeat_seconds": 60,
+            # ---- 第三轮 OPT-2/3/5/6（与 config.example.yaml 逐项一致）----
+            "verify_state_after_write": True,
+            "max_tool_calls": 6,
+            "max_run_seconds": 900,
+            "max_state_mismatches": 2,
+            "memory_window": 5,
+            "reflection_rounds": 1,
+            "reflection_min_findings": 1,
         },
         "executor": "llm",
         "llm": {
