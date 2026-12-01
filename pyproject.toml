@@ -9,7 +9,6 @@ description = "A self-hosted AI worker for Plane Community Edition: picks up ass
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
-authors = [{ name = "plane-agent contributors" }]
 keywords = ["plane", "plane-ce", "agent", "llm", "self-hosted", "task-automation"]
 classifiers = [
     "Development Status :: 3 - Alpha",
