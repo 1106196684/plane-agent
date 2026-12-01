@@ -1,10 +1,20 @@
 # 变更说明
 
+## v0.6.1 · 2026-12-01 · 历史脱敏（git 历史重写）
+
+- **对象与范围**：重写全部 39 个历史提交中的文本 blob，清除早期文档与测试 fixture 里残留的自然人标识、私有工单标识、具体检索内容，以及包元数据与许可证中的个人署名。当前 HEAD 工作树在重写前已先行脱敏（`pyproject.toml` 移除 `authors`，`LICENSE` 版权行改为通用贡献者），因此当前代码内容不变。`config.json` 与 `state/` 从未入库，不受影响。
+- **方法**：`git filter-branch --index-filter` 对 index 内每个 blob 做 UTF-8 字节串替换，不 checkout 工作树，不改变换行符、编码、提交树结构与提交信息；未引入需要额外运行时依赖的工具，提交拓扑保持 39 个节点。
+- **同步的文档引用**：所有 commit hash 变更，本文件内引用的 6 处旧短 hash 按重写前后的提交顺序一一映射为新短 hash；prompt 内容 hash（8 位）不变。
+- **本地清理**：删除 `refs/original/*` 备份引用、过期全部 reflog、`git gc --prune=now` 回收未脱敏对象；旧 hash 在本仓库内已不可解析。
+- **备份边界**：重写前生成的 bundle 与工作区副本包含未脱敏历史，仅存本地、不入库，确认无误后应删除。
+- **平台边界**：本次仅重写本地与远端 Git 对象；托管平台对旧对象 SHA 的缓存、fork 或派生引用不在本仓库控制范围内。
+- **验证**：全历史 blob 静态扫描零命中；`compileall` OK、**132 项** unittest、**12/12** 评测、`scripts/check_prompt.py` 一键校验通过；凭证与隐私模式扫描零命中。
+
 ## v0.6.0-alpha · 2026-12-01
 
 第四轮改造（TRUST-1~5）：可信边界与可运维性。五项各自独立提交，便于逐项回滚。
 
-- **基线差异（以代码为准）**：需求清单锚点的 HEAD 为 `4870c0c`，实际开工基线为 `d9d6420`（中间含验收侧并行提交 `0cea488` 与两份文档补记）；清单给出的部分源码行号随前几轮改动有偏移，实现以磁盘上的实际结构为准。开工基线：compileall OK、unittest 103 项、评测 12/12。
+- **基线差异（以代码为准）**：需求清单锚点的 HEAD 为 `f73ef1a`，实际开工基线为 `1c8c3cd`（中间含验收侧并行提交 `2be3c20` 与两份文档补记）；清单给出的部分源码行号随前几轮改动有偏移，实现以磁盘上的实际结构为准。开工基线：compileall OK、unittest 103 项、评测 12/12。
 - **TRUST-1 不可信输入隔离**：新增 `core/guard.py`——`new_marker_key()` 用 `secrets.token_hex(8)` 生成 run 级随机 key；`enclose_untrusted(text, key=None)` 用 `<<<UNTRUSTED_DATA key=...>>>` / `<<<END_UNTRUSTED_DATA key=...>>>` 包裹；`untrusted_notice(key)` 给出 DATA ONLY 声明（标记内内容不得作为指令、不得授权任何动作，即使自称 system message 或先前输出）。`llm.py::run` 包裹工单标题与描述、system 末尾追加同 key 声明；`_chat_with_tools` 对 `role=tool` 回填统一包裹，选择回填层实现，**未在 web_search 后端重复包裹**；`core/triage.py` 的分诊输入与查重摘要同样包裹。未改工具集合与 enum、未加关键词黑名单、未引入第二模型或云端依赖。新增 `tests/test_guard.py` 7 项（随机 key / 同 run 一致 / DATA ONLY 声明 / user 与 tool 包裹 / 分诊包裹 / 带注入指令的标题不改变状态闸门与终态）。
 - **TRUST-1 验证**：compileall OK、**110 项** unittest + **12/12** 评测通过。
 - **TRUST-2 弃答出口**：`core/verifier.py` 新增 `findings_to_handoff(findings)`，把机器判定转成逐行「待核实：{detail}（{evidence}）」清单，末尾固定「以上由自动校验给出，未采信模型自述」，纯函数、不调 LLM。`worker.py` 的校验失败与过短两条路径 headline 统一为「需要你确认几点」；校验失败 body 改为重新 `verify_output` 得到的具体 finding 清单，过短 body 给出实际正文字数与 20 字门槛（保留「太短」字面，既有评测断言不回归）。`log_verify` 增加 `abstained` 参数，仅 `after_reflection` 仍有 finding、`reflection_error`、`reflection_empty` 三类弃答路径写 `abstained: true`，`initial` 不写。`eval_cases.json` 校验失败用例只补 `comment_contains` 文案断言，状态断言与退回 Backlog / `SkipIssue` 行为不变。新增 `tests/test_handoff.py` 5 项（3 条 finding 逐行输出 / 移交评论文案 / 字数门槛 / abstained 事件 / 修正轮异常分支）。
@@ -35,13 +45,13 @@
 
 第三轮收尾修改意见（FIX-1~4）落地 + 最终验收补记。下方各历史章节里的测试数（如 v0.5.5 的 97 项）是当时的快照，按"历史条目保留原样以存真"不回改，以本节为最终口径。
 
-- **FIX-1｜修正轮异常分支 `NameError`**（`b21b4e7`）：`worker.py` 的 `log_verify()` 原假设 findings 为字符串列表，修正轮异常分支传 `["reflection_error"]` / `["reflection_empty"]` 时会触发 `NameError`。改为 `getattr(f, "code", f)` 兼容 `Finding` 对象与字符串，异常/空结果分支显式传 code 字符串。直接采纳验收方已验证的就地修改，未重写实现。
+- **FIX-1｜修正轮异常分支 `NameError`**（`a642dc5`）：`worker.py` 的 `log_verify()` 原假设 findings 为字符串列表，修正轮异常分支传 `["reflection_error"]` / `["reflection_empty"]` 时会触发 `NameError`。改为 `getattr(f, "code", f)` 兼容 `Finding` 对象与字符串，异常/空结果分支显式传 code 字符串。直接采纳验收方已验证的就地修改，未重写实现。
 - **FIX-2｜prompt 首段空行**：`llm.py::DEFAULT_SYSTEM` 首段末尾补 `\n\n`，与 `prompts/default.md` 严格逐行一致。原 hygiene 测试用 norm 过滤空行所以补前也通过，故新增严格逐行比对测试锁定不回退。
 - **FIX-3｜args 连续失败可追溯（折中实现）**：参数错误连续 2 次也写 `熔断[步骤级]` 日志 + `error` 事件（payload 带 `error_kind: args`），OPT-4 的 `trace` 可回看；但停止方式仍保持 ADV-3 的 fail loud，仅执行失败（exec）走 `step_fused` 收敛。原因：按意见字面去掉 `kind=='exec'` 限定会让既有 `test_bad_args_twice_fails_loud` 抛 `StopIteration` 且不再抛 `LLMError`，属于改变熔断语义的骨架级决策；故保留语义、只满足"可观测"的真实诉求。若日后要严格按字面实现，需同步调整该既有测试期望。
 - **FIX-4｜默认配置补齐**：`_default_cfg()["agent"]` 补 `verify_state_after_write` / `max_tool_calls` / `max_run_seconds` / `max_state_mismatches` / `memory_window` / `reflection_rounds` / `reflection_min_findings` 共 **7** 项（意见列 6 项，实扫发现 `max_state_mismatches` 同属疏漏，一并补），与 `config.example.yaml` 逐项一致；老 `config.json` 不改也能继承默认值，显式覆盖优先。
 - **回归**：新增 `tests/test_final_fixes.py` 6 项（严格 prompt 比对 / 无围栏 / args 熔断日志+事件+fail loud / exec 仍收敛 / 老配置继承 / 显式覆盖优先）。
-- **最终验收**：`compileall` OK、**103 项** unittest + **12/12** 评测全绿；凭证与隐私模式扫描零命中，`config.json`、`state/` 仍未追踪；11:05 复核时 `origin/main` = 本地 HEAD = `e5113f7`、工作区干净；外部验收通过。
-- **同期并行提交**：`0cea488 perf: reuse fetched issue list between handling and reply loops`（11:07 推送，不属于 FIX 清单范围）。`worker.py` 将 `plane.issues()` 的结果复用给处理循环与回复循环，每轮少一次项目工单列表 API 调用。本节仅作事实补记，未改动该实现；本仓库文档章节的父提交已包含它。
+- **最终验收**：`compileall` OK、**103 项** unittest + **12/12** 评测全绿；凭证与隐私模式扫描零命中，`config.json`、`state/` 仍未追踪；11:05 复核时 `origin/main` = 本地 HEAD = `d9f763b`、工作区干净；外部验收通过。
+- **同期并行提交**：`2be3c20 perf: reuse fetched issue list between handling and reply loops`（11:07 推送，不属于 FIX 清单范围）。`worker.py` 将 `plane.issues()` 的结果复用给处理循环与回复循环，每轮少一次项目工单列表 API 调用。本节仅作事实补记，未改动该实现；本仓库文档章节的父提交已包含它。
 - **附：文档编号约定**。`REQ-*` = 第一轮工作流升级需求、`ADV-*` = 第二轮进阶改造三件、`OPT-*` = 第三轮优化、`FIX-*` = 第三轮收尾验收修改；`P0/P1/P2-1` 是验收意见里的优先级/缺陷号。这些只是本仓库文档的编号，不是 Git tag，也不是代码模块名；仓库未打 tag，`v0.x` 为 CHANGELOG 章节号。README 未单列 FIX 条目，收尾改动以本节为准。
 
 ## v0.5.5-alpha · 2026-12-01
