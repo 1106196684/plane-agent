@@ -1,5 +1,13 @@
 # 变更说明
 
+## v0.5.0-alpha · 2026-12-01
+
+第三轮改造 OPT-1：格式清零（prompt hygiene）。
+
+- **核查结论：三处 prompt 已合规、无需修改**。`DEFAULT_SYSTEM`（llm.py）、`TRIAGE_SYSTEM`（triage.py）、`prompts/{default,code,research}.md` 逐一检查：无 ` ``` ` 代码围栏、无 LaTeX `$` 符号、无动态时间戳/日期。`TRIAGE_SYSTEM` 第一句本身禁止模型输出 markdown 代码块（正向约束，保留）；`code.md` 的"代码用 Markdown 代码块包裹"是交付物格式要求（保留）；`_extract_json` 对围栏的容忍属解析侧历史兼容（按需求不动）。
+- 新增 `tests/test_prompt_hygiene.py` 6 项，锁定"生成侧 prompt 不带围栏/LaTeX/动态时间、DEFAULT_SYSTEM 与 default.md 一致、TRIAGE 禁止代码块约束不丢"，防止回退。
+- 全套 53 项通过，评测集 10/10。不引入约束解码（LM Studio 后端既定）。
+
 ## v0.4.3-alpha · 2026-12-01
 
 验收 P2-1（非阻断残余缺陷）：outbox"Plane 已收到结论评论、本地 `mark_sent` 前崩溃"的窗口会重复发一条结论评论。清单原验收点覆盖的是"入队后、发送前"崩溃（正确），这个窗口未覆盖。
