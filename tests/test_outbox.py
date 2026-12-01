@@ -1,0 +1,161 @@
+"""ADV-1 回归测试：SQLite 四件套 + outbox 幂等 + 429 Retry-After。
+
+跑法：python -m unittest tests/test_outbox.py -v
+"""
+from __future__ import annotations
+
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from plane_agent.adapter.plane import PlaneClient, PlaneError  # noqa: E402
+from plane_agent.core.state import StateStore  # noqa: E402
+from plane_agent.core.worker import Worker  # noqa: E402
+
+
+def new_store() -> StateStore:
+    return StateStore(Path(tempfile.mkdtemp()) / "agent.db")
+
+
+class FakePlane:
+    """记录写调用；可注入异常模拟崩溃/限流。"""
+
+    def __init__(self) -> None:
+        self.comments_added: list[str] = []
+        self.patched: list[dict] = []
+        self.fail_add_comment = False
+
+    def add_comment(self, project_id, issue_id, html, parent=None):
+        if self.fail_add_comment:
+            raise PlaneError("HTTP 503 服务不可用", status=503)
+        self.comments_added.append(html)
+        return "c-1"
+
+    def patch_issue(self, project_id, issue_id, body):
+        self.patched.append(body)
+        return {}
+
+
+def make_worker(store: StateStore, plane: FakePlane) -> Worker:
+    cfg = {
+        "plane": {"agent_user_id": "bot-1"},
+        "agent": {},
+    }
+    return Worker(cfg, plane, store)  # type: ignore[arg-type]
+
+
+class TestSQLitePragmas(unittest.TestCase):
+    def test_wal_and_busy_timeout(self):
+        store = new_store()
+        self.assertEqual(str(store.pragma("journal_mode")).lower(), "wal")
+        self.assertEqual(store.pragma("busy_timeout"), 5000)
+        self.assertEqual(store.pragma("foreign_keys"), 1)
+
+    def test_outbox_table_exists(self):
+        store = new_store()
+        names = {r[0] for r in store._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table'"
+        ).fetchall()}
+        self.assertIn("outbox", names)
+
+
+class TestOutboxIdempotency(unittest.TestCase):
+    def test_same_key_insert_twice_keeps_one_row(self):
+        store = new_store()
+        args = ("i-1", "add_comment", {"html": "x"}, "i-1:add_comment:abc")
+        self.assertTrue(store.enqueue(*args))
+        self.assertFalse(store.enqueue(*args))
+        self.assertEqual(len(store.pending_ops()), 1)
+
+    def test_enqueue_many_is_atomic_on_conflict(self):
+        store = new_store()
+        store.enqueue("i-1", "add_comment", {"html": "x"}, "k1")
+        added = store.enqueue_many([
+            ("i-1", "add_comment", {"html": "x"}, "k1"),  # 重复
+            ("i-1", "patch_issue", {"body": {"state": "s"}}, "k2"),  # 新
+        ])
+        self.assertEqual(added, 1)
+        self.assertEqual(len(store.pending_ops()), 2)
+
+    def test_crash_before_flush_then_restart_sends_exactly_once(self):
+        """模拟结论评论已入队、发送前崩溃：重建 worker 后 flush 补发，评论恰好一条。"""
+        store = new_store()
+        plane = FakePlane()
+        ops = [
+            ("i-1", "add_comment", {"project_id": "p", "issue_id": "i-1", "html": "<p>结论</p>"}, "i-1:add_comment:fp"),
+            ("i-1", "patch_issue", {"project_id": "p", "issue_id": "i-1", "body": {"state": "review"}}, "i-1:patch_issue:review"),
+        ]
+        store.enqueue_many(ops)
+        # 崩溃：此刻 Plane 上什么都没有
+        self.assertEqual(len(plane.comments_added), 0)
+        # 重启：新 worker 首轮 flush 补发
+        worker = make_worker(store, plane)
+        worker.flush_outbox()
+        self.assertEqual(len(plane.comments_added), 1)
+        self.assertEqual(len(plane.patched), 1)
+        self.assertEqual(store.outbox_counts().get("sent"), 2)
+        # 再次 flush 不重复发送
+        worker.flush_outbox()
+        self.assertEqual(len(plane.comments_added), 1)
+
+    def test_fail_twice_marks_dead(self):
+        store = new_store()
+        plane = FakePlane()
+        plane.fail_add_comment = True
+        store.enqueue("i-1", "add_comment", {"project_id": "p", "issue_id": "i-1", "html": "x"}, "k")
+        worker = make_worker(store, plane)
+        worker.flush_outbox()  # attempt 1 -> pending
+        worker.flush_outbox()  # attempt 2 -> dead
+        counts = store.outbox_counts()
+        self.assertEqual(counts.get("dead"), 1)
+        self.assertEqual(len(plane.comments_added), 0)
+
+
+class TestRetryAfter(unittest.TestCase):
+    def _http_error(self, code: int, headers=None) -> Exception:
+        import io
+        resp = mock.MagicMock()
+        resp.code = code
+        resp.read.return_value = b'{"error":"rate limit"}'
+        resp.headers = headers or {}
+        return __import__("urllib.error", fromlist=["HTTPError"]).HTTPError(
+            "http://x", code, "err", resp.headers, io.BytesIO(b"")
+        )
+
+    def test_429_with_retry_after_retries_once(self):
+        client = PlaneClient("http://x", "ws", "tok")
+        from urllib.error import HTTPError
+        err = HTTPError("http://x", 429, "err", {"Retry-After": "1"}, None)
+
+        responses = [err, mock.MagicMock()]
+        responses[1].__enter__ = mock.Mock(return_value=responses[1])
+        responses[1].__exit__ = mock.Mock(return_value=False)
+        responses[1].read.return_value = b'{"id":"ok"}'
+
+        with mock.patch("plane_agent.adapter.plane.urllib.request.urlopen", side_effect=responses) as urlopen, \
+             mock.patch("plane_agent.adapter.plane.time.sleep") as sleep:
+            result = client._call("GET", "/ping")
+        self.assertEqual(result, {"id": "ok"})
+        self.assertEqual(urlopen.call_count, 2)
+        sleep.assert_called_once_with(1.0)
+
+    def test_429_without_retry_after_does_not_retry(self):
+        client = PlaneClient("http://x", "ws", "tok")
+        from urllib.error import HTTPError
+        err = HTTPError("http://x", 429, "err", {}, None)
+
+        with mock.patch("plane_agent.adapter.plane.urllib.request.urlopen", side_effect=err) as urlopen, \
+             mock.patch("plane_agent.adapter.plane.time.sleep") as sleep:
+            with self.assertRaises(PlaneError) as ctx:
+                client._call("GET", "/ping")
+        self.assertEqual(urlopen.call_count, 1)
+        sleep.assert_not_called()
+        self.assertIn("Retry-After", str(ctx.exception))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

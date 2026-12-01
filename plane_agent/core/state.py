@@ -6,9 +6,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 import threading
+from datetime import datetime, timezone
 from pathlib import Path
 
 _SCHEMA = """
@@ -37,6 +39,18 @@ CREATE TABLE IF NOT EXISTS replies (
     last        TEXT,
     at          TEXT
 );
+CREATE TABLE IF NOT EXISTS outbox (
+    id              INTEGER PRIMARY KEY AUTOINCREMENT,
+    issue_id        TEXT NOT NULL,
+    op              TEXT NOT NULL,
+    payload         TEXT NOT NULL,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    status          TEXT NOT NULL DEFAULT 'pending',
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    last_error      TEXT,
+    created_at      TEXT,
+    sent_at         TEXT
+);
 """
 
 
@@ -46,6 +60,11 @@ class StateStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        # ADV-1 四件套：WAL 让读写并发；busy_timeout 让抢锁排队而非立刻报错；
+        # foreign_keys 开启约束；写事务统一走 BEGIN IMMEDIATE（见 _write_tx）。
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA busy_timeout=5000")
+        self._conn.execute("PRAGMA foreign_keys=ON")
         self._conn.executescript(_SCHEMA)
         self._conn.commit()
         # 向后兼容：老库没有 triaged 列就补上（REQ-2 分诊幂等标记）
@@ -53,6 +72,124 @@ class StateStore:
         if "triaged" not in cols:
             self._conn.execute("ALTER TABLE issues ADD COLUMN triaged INTEGER NOT NULL DEFAULT 0")
             self._conn.commit()
+
+    @contextlib.contextmanager
+    def _write_tx(self):
+        """显式写事务：BEGIN IMMEDIATE 起，成功 COMMIT，异常 ROLLBACK。
+
+        单进程单连接下锁竞争为零；这几步是给将来可能的并发留正确基线。
+        """
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+            except Exception:
+                self._conn.rollback()
+                raise
+            else:
+                self._conn.commit()
+
+    def pragma(self, name: str):
+        """只读回读 PRAGMA，供自检/测试用。"""
+        return self._conn.execute(f"PRAGMA {name}").fetchone()[0]
+
+    # ---- outbox（ADV-1）----
+
+    @staticmethod
+    def _utc_now() -> str:
+        return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    def enqueue(
+        self, issue_id: str, op: str, payload: dict, idempotency_key: str
+    ) -> bool:
+        """把一条对外写操作写入 outbox，与业务状态同一事务提交。
+
+        返回 True=新入队，False=同 key 已存在（INSERT OR IGNORE 兜底重复）。
+        """
+        with self._write_tx():
+            cur = self._conn.execute(
+                "INSERT OR IGNORE INTO outbox "
+                "(issue_id, op, payload, idempotency_key, status, attempts, created_at) "
+                "VALUES (?, ?, ?, ?, 'pending', 0, ?)",
+                (
+                    issue_id,
+                    op,
+                    json.dumps(payload, ensure_ascii=False, sort_keys=True),
+                    idempotency_key,
+                    self._utc_now(),
+                ),
+            )
+            return cur.rowcount == 1
+
+    def enqueue_many(self, ops: list[tuple[str, str, dict, str]]) -> int:
+        """同一事务内批量入队，返回实际新入队条数。
+
+        每条为 (issue_id, op, payload, idempotency_key)。
+        """
+        added = 0
+        with self._write_tx():
+            for issue_id, op, payload, key in ops:
+                cur = self._conn.execute(
+                    "INSERT OR IGNORE INTO outbox "
+                    "(issue_id, op, payload, idempotency_key, status, attempts, created_at) "
+                    "VALUES (?, ?, ?, ?, 'pending', 0, ?)",
+                    (
+                        issue_id,
+                        op,
+                        json.dumps(payload, ensure_ascii=False, sort_keys=True),
+                        key,
+                        self._utc_now(),
+                    ),
+                )
+                added += 1 if cur.rowcount == 1 else 0
+        return added
+
+    def pending_ops(self, limit: int = 50) -> list[dict]:
+        rows = self._conn.execute(
+            "SELECT id, issue_id, op, payload, idempotency_key, attempts, created_at "
+            "FROM outbox WHERE status='pending' ORDER BY id LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [
+            {
+                "id": r[0], "issue_id": r[1], "op": r[2], "payload": json.loads(r[3]),
+                "idempotency_key": r[4], "attempts": r[5], "created_at": r[6],
+            }
+            for r in rows
+        ]
+
+    def mark_sent(self, op_id: int) -> None:
+        with self._write_tx():
+            self._conn.execute(
+                "UPDATE outbox SET status='sent', sent_at=? WHERE id=?",
+                (self._utc_now(), op_id),
+            )
+
+    def mark_failed(self, op_id: int, err: str) -> bool:
+        """失败一次 attempts+1；超过上限标 dead 不再重试。返回是否本次刚变 dead。"""
+        with self._write_tx():
+            row = self._conn.execute(
+                "SELECT status, attempts FROM outbox WHERE id=?", (op_id,)
+            ).fetchone()
+            if not row or row[0] == "dead":
+                return False
+            self._conn.execute(
+                "UPDATE outbox SET attempts=attempts+1, last_error=? WHERE id=?",
+                (err[:500], op_id),
+            )
+            new_attempts = row[1] + 1
+            if new_attempts >= 2:
+                self._conn.execute(
+                    "UPDATE outbox SET status='dead' WHERE id=?", (op_id,)
+                )
+                return True
+        return False
+
+    def outbox_counts(self) -> dict:
+        rows = self._conn.execute(
+            "SELECT status, COUNT(*) FROM outbox GROUP BY status"
+        ).fetchall()
+        return dict(rows)
 
     # ---- issues ----
 
@@ -66,7 +203,7 @@ class StateStore:
         return dict(zip(cols, row))
 
     def set_issue(self, **fields) -> None:
-        with self._lock:
+        with self._write_tx():
             keys = list(fields)
             vals = [fields[k] for k in keys]
             placeholders = ",".join("?" for _ in keys)
@@ -76,21 +213,20 @@ class StateStore:
                 f"ON CONFLICT(issue_id) DO UPDATE SET {updates}"
             )
             self._conn.execute(sql, vals)
-            self._conn.commit()
 
     def delete_issue(self, issue_id: str) -> None:
-        self._conn.execute("DELETE FROM issues WHERE issue_id = ?", (issue_id,))
-        self._conn.commit()
+        with self._write_tx():
+            self._conn.execute("DELETE FROM issues WHERE issue_id = ?", (issue_id,))
 
     # ---- runs ----
 
     def log_run(self, issue_id: str, model: str, prompt: str, status: str, output_len: int, elapsed_ms: int) -> None:
-        self._conn.execute(
-            "INSERT INTO runs (issue_id, model, prompt, status, output_len, elapsed_ms, created_at) "
-            "VALUES (?, ?, ?, ?, ?, ?, datetime('now'))",
-            (issue_id, model, prompt, status, output_len, elapsed_ms),
-        )
-        self._conn.commit()
+        with self._write_tx():
+            self._conn.execute(
+                "INSERT INTO runs (issue_id, model, prompt, status, output_len, elapsed_ms, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, datetime('now'))",
+                (issue_id, model, prompt, status, output_len, elapsed_ms),
+            )
 
     def recent_runs(self, limit: int = 20) -> list[dict]:
         rows = self._conn.execute(
@@ -107,12 +243,12 @@ class StateStore:
         return {"last": row[0], "at": row[1]} if row else None
 
     def set_reply(self, issue_id: str, last: str, at: str) -> None:
-        self._conn.execute(
-            "INSERT INTO replies (issue_id, last, at) VALUES (?, ?, ?) "
-            "ON CONFLICT(issue_id) DO UPDATE SET last=excluded.last, at=excluded.at",
-            (issue_id, last, at),
-        )
-        self._conn.commit()
+        with self._write_tx():
+            self._conn.execute(
+                "INSERT INTO replies (issue_id, last, at) VALUES (?, ?, ?) "
+                "ON CONFLICT(issue_id) DO UPDATE SET last=excluded.last, at=excluded.at",
+                (issue_id, last, at),
+            )
 
     def close(self) -> None:
         self._conn.close()

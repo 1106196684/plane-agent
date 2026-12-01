@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import html as html_lib
 import logging
 import os
@@ -259,6 +260,22 @@ def readable_error(exc: Exception) -> str:
     return "执行时遇到了一个内部错误。完整信息已记在本地日志，不会贴到工单里。"
 
 
+def _outbox_error(exc: Exception) -> str:
+    """outbox 发送失败的可读原因——这里的对象是 Plane 服务，不是本地模型。"""
+    from ..adapter.plane import PlaneError
+
+    text = str(exc)
+    low = text.casefold()
+    if isinstance(exc, PlaneError) or "http " in low:
+        if "429" in text:
+            return "Plane 触发了限流，稍后会自动重试。"
+        status = "服务暂时不可用" if "http 5" in low else "请求被拒绝"
+        return f"Plane {status}，稍后会自动重试。"
+    if "connection" in low or "连不上" in text:
+        return "连不上 Plane 服务，可能没启动或网络有问题。"
+    return "同步到 Plane 时出错，稍后会自动重试。"
+
+
 def conclusion_html(headline: str, body: str, next_step: str) -> str:
     """REQ-5：一条 run 只发一条结论评论——首句人话 + 正文 + 一条下一步。"""
     parts = [f"<p><strong>{html_lib.escape(headline)}</strong></p>"]
@@ -414,18 +431,36 @@ class Worker:
 
         # REQ-3：完成停在 Human Review，不由 agent 直接标 Done。
         # REQ-5：产出 + 收尾合并成一条结论评论。
-        self.plane.add_comment(
-            project["id"],
-            issue["id"],
-            conclusion_html(
-                "已完成，请过目",
-                output,
-                f"如需返工：改工单描述或把状态改回 {self.ready_state}，我会自动重跑一次。",
-            ),
+        # ADV-1：结论评论 + 状态置 review 这一对走 outbox——同一本地事务入队，
+        # 再由 flush 发给 Plane。崩溃在入队后、发送前时，下一轮 run_once 开头补发，
+        # 靠 idempotency_key 保证恰好一条，不多跑也不漏发。
+        conclusion = conclusion_html(
+            "已完成，请过目",
+            output,
+            f"如需返工：改工单描述或把状态改回 {self.ready_state}，我会自动重跑一次。",
         )
+        fingerprint = hashlib.sha256(conclusion.encode("utf-8")).hexdigest()[:16]
+        ops: list[tuple[str, str, dict, str]] = [
+            (
+                issue["id"],
+                "add_comment",
+                {"project_id": project["id"], "issue_id": issue["id"], "html": conclusion},
+                f"{issue['id']}:add_comment:{fingerprint}",
+            )
+        ]
         if review:
-            self.plane.patch_issue(project["id"], issue["id"], {"state": review["id"]})
-            log.info("状态 → %s", review["name"])
+            ops.append(
+                (
+                    issue["id"],
+                    "patch_issue",
+                    {"project_id": project["id"], "issue_id": issue["id"], "body": {"state": review["id"]}},
+                    f"{issue['id']}:patch_issue:{review['name'].casefold()}",
+                )
+            )
+        self.store.enqueue_many(ops)
+        self.flush_outbox()
+        if review:
+            log.info("状态 → %s（已入 outbox）", review["name"])
         log.info("完成 %s", seq)
 
     # ---- 租约自愈 ----
@@ -674,9 +709,54 @@ class Worker:
         log.info("回复了 %s 的评论（%d 字）", seq, len(reply))
         return True
 
+    # ---- outbox flush（ADV-1）----
+
+    def flush_outbox(self, limit: int = 50) -> int:
+        """把 outbox 里 pending 的对外写操作发给 Plane，成功即 mark_sent。
+
+        幂等由 idempotency_key 唯一约束 + Plane 侧同名操作天然覆盖保证：
+        结论评论按 html 指纹做 key，状态 patch 按目标状态名做 key，重发撞已 sent 的行不会重复入队。
+        每条最多 2 次，仍失败标 dead 并留可读原因（不贴堆栈）。返回成功发送条数。
+        """
+        sent = 0
+        for op in self.store.pending_ops(limit):
+            name = op["op"]
+            payload = op["payload"]
+            try:
+                if name == "add_comment":
+                    self.plane.add_comment(**payload)
+                elif name == "patch_issue":
+                    self.plane.patch_issue(**payload)
+                else:
+                    raise ValueError(f"未知 outbox 操作: {name}")
+                self.store.mark_sent(op["id"])
+                sent += 1
+                log.info("outbox 已发送 %s (%s)", name, op["idempotency_key"][:24])
+            except Exception as exc:  # noqa: BLE001
+                err = _outbox_error(exc)
+                just_dead = self.store.mark_failed(op["id"], err)
+                log.warning("outbox 发送失败 %s: %s", op["idempotency_key"][:24], err)
+                # 重试耗尽：发一条可读提示（直写，不再入 outbox，避免递归）。
+                if just_dead and payload.get("issue_id"):
+                    try:
+                        self.plane.add_comment(
+                            payload.get("project_id", ""),
+                            payload["issue_id"],
+                            conclusion_html(
+                                "同步到 Plane 时遇到问题",
+                                err + "。本地已记录，稍后会自动重试；若持续失败请检查 Plane 服务状态。",
+                                "",
+                            ),
+                        )
+                    except Exception:  # noqa: BLE001
+                        log.warning("outbox 失败提示评论也发不出去，仅记本地日志")
+        return sent
+
     # ---- 一轮 ----
 
     def run_once(self) -> int:
+        # 每轮先补发上一轮崩溃遗留的 outbox（ADV-1：断电不丢不重）。
+        self.flush_outbox()
         handled = 0
         for project in self.plane.projects(self.agent_cfg.get("project_ids")):
             states = self.plane.states(project["id"])

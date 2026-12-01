@@ -1,5 +1,16 @@
 # 变更说明
 
+## v0.4.0-alpha · 2026-12-01
+
+ADV-1：SQLite 四件套 + outbox 幂等，堵住"通知 Plane 到一半崩了"导致卡单/重复执行。
+
+- **四件套**：`StateStore` 建连后立即设 `journal_mode=WAL` / `busy_timeout=5000` / `foreign_keys=ON`；所有写事务改走显式 `BEGIN IMMEDIATE`（`_write_tx` 上下文，成功 COMMIT、异常 ROLLBACK）。单进程单连接下零锁竞争，给将来并发留正确基线。
+- **outbox 表**：新增 `outbox`（issue_id/op/payload/idempotency_key UNIQUE/status/attempts/last_error/created_at/sent_at）+ `enqueue`/`enqueue_many`（INSERT OR IGNORE 兜底重复）/`pending_ops`/`mark_sent`/`mark_failed`/`outbox_counts`。
+- **入队范围**：仅"成功时的结论评论 + 状态置 Human Review"这一对走 outbox（同事务入队，立即 flush）；Progress 原地编辑、失败/过短分支保持直写（临时态，不值得走 outbox）。
+- **flush 与补发**：`flush_outbox()` 每轮 `run_once` 开头先跑一次，补发上轮崩溃遗留；idempotency_key 用「工单ID:操作:评论指纹/状态名」，`mark_failed` 最多 2 次后标 dead 并发一条可读提示（直写避免递归）。老库自动加表，历史数据不动。
+- **429 处理**：`PlaneClient._call` 解析 `Retry-After`，按提示 sleep 后重试一次（上限 30s）；无该头则不盲目重试、抛可读错误。
+- 新增 `tests/test_outbox.py` 8 项；全套 35 项通过。老库迁移实测：加 outbox/triaged 列、旧数据保留、PRAGMA 回读 wal/5000 全对。
+
 ## v0.3.4-alpha · 2026-11-30
 
 进度评论不再堆积：领取新任务时自动清理本工单的旧进度评论。

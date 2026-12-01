@@ -9,6 +9,7 @@ Supported: Plane Community Edition v1.5.x (REST API at /api/v1).
 from __future__ import annotations
 
 import json
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -55,24 +56,44 @@ class PlaneClient:
         if params:
             url += "?" + urllib.parse.urlencode(params)
         data = json.dumps(body).encode("utf-8") if body is not None else None
-        req = urllib.request.Request(url, data=data, method=method)
-        req.add_header("x-api-key", self.token)
-        req.add_header("Content-Type", "application/json")
-        try:
-            with urllib.request.urlopen(req, timeout=self.timeout) as resp:
-                raw = resp.read().decode("utf-8")
-                return json.loads(raw) if raw else {}
-        except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", "replace")[:500]
-            hint = ""
-            if exc.code in (403, 404) and ("not valid" in detail or "permission" in detail.lower()):
-                hint = (
-                    "token 可能已被软删除，或工作区 slug 漂移了（删除/重建工作区会让旧 token 失效）。"
-                    "请重建 token 并核对 workspace_slug。"
-                )
-            raise PlaneError(f"HTTP {exc.code} {method} {path} :: {detail}", status=exc.code, hint=hint) from None
-        except urllib.error.URLError as exc:
-            raise PlaneError(f"connection failed: {exc.reason}\nURL: {url}") from None
+
+        def build_req() -> urllib.request.Request:
+            req = urllib.request.Request(url, data=data, method=method)
+            req.add_header("x-api-key", self.token)
+            req.add_header("Content-Type", "application/json")
+            return req
+
+        # ADV-1：429 带 Retry-After 时按提示等待后重试一次；无该头则不重试。
+        for attempt in (0, 1):
+            try:
+                with urllib.request.urlopen(build_req(), timeout=self.timeout) as resp:
+                    raw = resp.read().decode("utf-8")
+                    return json.loads(raw) if raw else {}
+            except urllib.error.HTTPError as exc:
+                if exc.code == 429 and attempt == 0:
+                    retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                    try:
+                        wait = min(float(retry_after), 30.0) if retry_after is not None else None
+                    except (TypeError, ValueError):
+                        wait = None
+                    if wait is not None:
+                        time.sleep(wait)
+                        continue
+                    # 有 429 但没有可解析的 Retry-After：不盲目重试
+                    raise PlaneError(
+                        f"HTTP 429 {method} {path} :: 触发限流但未提供 Retry-After，请稍后重试",
+                        status=429,
+                    ) from None
+                detail = exc.read().decode("utf-8", "replace")[:500]
+                hint = ""
+                if exc.code in (403, 404) and ("not valid" in detail or "permission" in detail.lower()):
+                    hint = (
+                        "token 可能已被软删除，或工作区 slug 漂移了（删除/重建工作区会让旧 token 失效）。"
+                        "请重建 token 并核对 workspace_slug。"
+                    )
+                raise PlaneError(f"HTTP {exc.code} {method} {path} :: {detail}", status=exc.code, hint=hint) from None
+            except urllib.error.URLError as exc:
+                raise PlaneError(f"connection failed: {exc.reason}\nURL: {url}") from None
 
     def _paginate(self, path: str, params: Optional[dict] = None, limit: int = 500) -> list[dict]:
         """走 cursor 分页直到没有下一页或超过 limit 条。"""
