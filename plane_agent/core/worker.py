@@ -274,6 +274,26 @@ def error_kind_of(exc: Exception) -> str:
     return "other"
 
 
+def _prompt_version(prompt_template: str | None, cfg: dict) -> str:
+    """OPT-4：prompt 内容短 hash（8 位），用于事件归因。"""
+    import hashlib
+
+    text = ""
+    if prompt_template:
+        try:
+            from pathlib import Path
+
+            name = prompt_template if prompt_template.endswith(".md") else prompt_template + ".md"
+            p = Path(__file__).resolve().parent.parent / "prompts" / name
+            if p.exists():
+                text = p.read_text(encoding="utf-8")
+        except OSError:
+            pass
+    if not text:
+        text = str(__import__("plane_agent.executors.llm", fromlist=["DEFAULT_SYSTEM"]).DEFAULT_SYSTEM)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:8]
+
+
 class StateMismatch(Exception):
     """OPT-2：Plane 返回 200 但回读状态与目标不一致，不能当成功。"""
 
@@ -362,6 +382,21 @@ class Worker:
             self._label_cache[pid] = mapping
         return self._label_cache[pid]
 
+    def _log_execution_events(
+        self, issue_id: str, run_id: int | None, ctx, status: str,
+        elapsed_ms: int, prompt_ver: str, err: str = "",
+    ) -> None:
+        """OPT-4：执行前后各一条事件；payload 只记 id/短摘要，不记完整描述。"""
+        model = ctx.model or ""
+        self.store.log_event(
+            "prompt", issue_id=issue_id, run_id=run_id, model=model, prompt_ver=prompt_ver,
+            payload={"template": ctx.prompt_template or "default", "status": status},
+        )
+        self.store.log_event(
+            "conclusion", issue_id=issue_id, run_id=run_id, model=model, prompt_ver=prompt_ver,
+            payload={"status": status, "elapsed_ms": elapsed_ms, "error": err[:120]},
+        )
+
     # ---- 单条工单 ----
 
     def handle_issue(self, project: dict, issue: dict, states: list[dict]) -> None:
@@ -435,16 +470,25 @@ class Worker:
         hb.start()
 
         started = time.monotonic()
+        # OPT-4：prompt_ver = 所用 prompt 内容的短 hash，用于归因"哪版 prompt 出了问题"。
+        prompt_ver = _prompt_version(ctx.prompt_template, self.cfg)
+        ctx.runtime["prompt_ver"] = prompt_ver
+        ctx.runtime["store"] = self.store
+        run_id: int | None = None
         try:
             output = executor.run(issue, ctx)
             elapsed_ms = int((time.monotonic() - started) * 1000)
-            self.store.log_run(issue["id"], ctx.model or "", ctx.prompt_template or "", "ok", len(output), elapsed_ms)
+            run_id = self.store.log_run(
+                issue["id"], ctx.model or "", ctx.prompt_template or "", "ok", len(output), elapsed_ms
+            )
+            self._log_execution_events(issue["id"], run_id, ctx, "ok", elapsed_ms, prompt_ver)
         except Exception as exc:  # noqa: BLE001
             elapsed_ms = int((time.monotonic() - started) * 1000)
-            self.store.log_run(
+            run_id = self.store.log_run(
                 issue["id"], ctx.model or "", ctx.prompt_template or "", "error", 0,
                 elapsed_ms, error_kind=error_kind_of(exc),
             )
+            self._log_execution_events(issue["id"], run_id, ctx, "error", elapsed_ms, prompt_ver, err=readable_error(exc))
             progress.step(1, "fail")
             # REQ-5：失败评论不贴堆栈，只给用户能看懂的原因 + 下一步。
             self.plane.add_comment(
@@ -815,6 +859,15 @@ class Worker:
                                 payload["project_id"], payload["issue_id"]
                             )
                             actual = (fresh or {}).get("state")
+                            # OPT-4：回查结果记事件（含目标/实际，不贴完整工单）。
+                            self.store.log_event(
+                                "verify", issue_id=payload["issue_id"],
+                                payload={
+                                    "target": str(target_state)[:8],
+                                    "actual": str(actual)[:8],
+                                    "ok": actual == target_state,
+                                },
+                            )
                             if actual != target_state:
                                 raise StateMismatch(
                                     f"目标 {str(target_state)[:8]}，实际 {str(actual)[:8]}"

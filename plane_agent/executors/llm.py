@@ -129,6 +129,20 @@ class LLMExecutor(Executor):
             )
             return data["choices"][0]
 
+        def emit(kind: str, payload: dict) -> None:
+            """OPT-4：写一条事件；runtime 未注入 store 时静默跳过（观测不阻断主流程）。"""
+            store = (runtime or {}).get("store")
+            if store is None:
+                return
+            store.log_event(
+                kind,
+                issue_id=str((runtime or {}).get("issue", {}).get("id") or ""),
+                run_id=(runtime or {}).get("run_id"),
+                model=model,
+                prompt_ver=str((runtime or {}).get("prompt_ver") or ""),
+                payload=payload,
+            )
+
         def converge(reason: str) -> dict:
             """给模型一条明确的收敛指令，基于已有信息作答，不再调工具。"""
             messages.append({
@@ -142,9 +156,11 @@ class LLMExecutor(Executor):
             elapsed = time.monotonic() - started_at
             if elapsed >= max_seconds:
                 log.error("熔断[预算级/时间] 已运行 %.0fs ≥ %ds，强制收敛", elapsed, max_seconds)
+                emit("error", {"kind": "budget_time", "elapsed": int(elapsed), "limit": max_seconds})
                 return converge(f"已达到运行时间上限（{max_seconds} 秒）。"), rounds
             if calls_made >= max_calls:
                 log.error("熔断[预算级/次数] 已调用 %d 次 ≥ %d，强制收敛", calls_made, max_calls)
+                emit("error", {"kind": "budget_calls", "calls": calls_made, "limit": max_calls})
                 return converge(f"已达到工具调用次数上限（{max_calls} 次）。"), rounds
 
             choice = ask()
@@ -166,6 +182,7 @@ class LLMExecutor(Executor):
                         "content": "已达到工具轮次上限，请基于已有信息给出结论，不要再调用工具。",
                     })
                 log.warning("熔断[轮次] 达到工具循环上限 %d 轮，已提示模型收敛", MAX_TOOL_ROUNDS)
+                emit("error", {"kind": "round_limit", "limit": MAX_TOOL_ROUNDS})
                 return ask(), rounds
 
             messages.append(msg)
@@ -195,8 +212,13 @@ class LLMExecutor(Executor):
                         round_has_bad_args = True
                     else:
                         log.info("工具调用 %s(%s)", name, str(args)[:80])
+                        emit("tool_call", {"tool": name, "args": str(args)[:120]})
                         result = tool_registry.dispatch(name, args, self.cfg, runtime)
                         exec_failed = str(result).startswith("工具执行失败")
+                        emit("tool_result", {
+                            "tool": name, "ok": not exec_failed,
+                            "result": str(result)[:200],
+                        })
 
                 calls_made += 1
                 # OPT-3 步骤级：同一工具连续同类失败达 2 次 → 收敛（日志标级）。
@@ -210,6 +232,10 @@ class LLMExecutor(Executor):
                             "熔断[步骤级] 工具 %s 连续 %d 次执行失败，强制收敛",
                             name, consecutive_errors[key],
                         )
+                        emit("error", {
+                            "kind": "step", "tool": name,
+                            "consecutive": consecutive_errors[key],
+                        })
                         messages.append({
                             "role": "tool", "tool_call_id": call_id, "name": name, "content": result,
                         })

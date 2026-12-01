@@ -1,5 +1,16 @@
 # 变更说明
 
+## v0.5.3-alpha · 2026-12-01
+
+第三轮改造 OPT-4：事件日志 + trace 命令——排障从"靠猜"变成"可 backtrack"。
+
+- **events 表**：`id/run_id/issue_id/kind/payload/model/prompt_ver/created_at`，含 run_id 索引，`CREATE TABLE IF NOT EXISTS` 老库自动建表。`log_event()` 写失败只告警不阻断主流程；`events(run_id)` 按时序返回，无 id 则返回最近 N 条（正序）。
+- **payload 脱敏**：`_safe_payload` 按 key 名过滤 token/key/secret/password/authorization（值替换为 `<hidden>`），其余值截 200 字；不记完整工单描述。
+- **prompt_ver**：取所用 prompt 文件内容的 sha256 前 8 位，记入事件用于归因"哪版 prompt 出问题"。
+- **四个最小埋点**：worker 执行前后（`prompt` + `conclusion`，含 model/prompt_ver/耗时）、llm 工具调用与结果（`tool_call`/`tool_result`）、OPT-2 回查结果（`verify`，含目标/实际状态）、三级熔断触发（`error`，含级别与工具名）。`log_run` 改为返回 run_id 供事件关联。
+- **CLI `trace`**：`trace <run_id>` 按时序打印事件；`trace` 无参列最近 5 次 run 的 id/状态/error_kind。两条路径均已实跑验证。
+- 新增 `tests/test_events.py` 8 项（含端到端埋点验证）；全套 73 项通过，评测集 10/10。
+
 ## v0.5.2-alpha · 2026-12-01
 
 第三轮改造 OPT-3：三级熔断——给小模型的工具循环加结构化边界。

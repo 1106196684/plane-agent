@@ -53,6 +53,42 @@ def _probe_llm(cfg: dict) -> dict:
         return {"reachable": False, "base_url": base, "error": str(exc)[:200]}
 
 
+def trace(cfg: dict, run_id: int | None) -> None:
+    """OPT-4：按时序打印某次 run 的事件；无 id 时列最近 5 次 run。"""
+    store = StateStore(_data_dir(cfg) / "agent.db")
+    if run_id is None:
+        runs = store.recent_runs(5)
+        if not runs:
+            print("暂无 run 记录。")
+            return
+        print("最近 run：")
+        for r in runs:
+            print(
+                f"  #{r['id']} {r.get('created_at') or ''} "
+                f"{r.get('status') or ''} {r.get('error_kind') or ''} "
+                f"issue={str(r.get('issue_id') or '')[:12]}"
+            )
+        print("用法：plane-agent trace <run_id> 查看该次事件。")
+        return
+
+    events = store.events(run_id)
+    if not events:
+        print(f"run #{run_id} 没有事件记录。")
+        return
+    print(f"run #{run_id} 事件（{len(events)} 条）：")
+    for e in events:
+        extra = []
+        if e.get("model"):
+            extra.append(f"model={e['model']}")
+        if e.get("prompt_ver"):
+            extra.append(f"pv={e['prompt_ver']}")
+        suffix = (" " + " ".join(extra)) if extra else ""
+        print(
+            f"  [{e['id']}] {e.get('created_at') or ''} {e['kind']}{suffix} "
+            f"issue={str(e.get('issue_id') or '')[:12]} {e.get('payload') or ''}"
+        )
+
+
 def doctor(cfg: dict) -> None:
     plane = PlaneClient(
         cfg["plane"]["base_url"],
@@ -147,6 +183,8 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("once", help="跑一轮就退出")
     p_watch = sub.add_parser("watch", help="持续轮询")
     p_watch.add_argument("--interval", type=int, help="轮询秒数，覆盖配置")
+    p_trace = sub.add_parser("trace", help="按时序打印某次 run 的事件")
+    p_trace.add_argument("run_id", nargs="?", type=int, help="run id；省略则列出最近 5 次 run")
 
     args = parser.parse_args(argv)
 
@@ -156,6 +194,10 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.mode == "doctor":
         doctor(cfg)
+        return
+
+    if args.mode == "trace":
+        trace(cfg, args.run_id)
         return
 
     missing = validate(cfg)

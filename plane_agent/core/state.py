@@ -53,6 +53,17 @@ CREATE TABLE IF NOT EXISTS outbox (
     created_at      TEXT,
     sent_at         TEXT
 );
+CREATE TABLE IF NOT EXISTS events (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id      INTEGER,
+    issue_id    TEXT,
+    kind        TEXT NOT NULL,
+    payload     TEXT NOT NULL DEFAULT '{}',
+    model       TEXT,
+    prompt_ver  TEXT,
+    created_at  TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_events_run ON events(run_id);
 """
 
 
@@ -283,13 +294,62 @@ class StateStore:
     def log_run(
         self, issue_id: str, model: str, prompt: str, status: str,
         output_len: int, elapsed_ms: int, error_kind: str = "",
-    ) -> None:
+    ) -> int:
+        """写入一条 run 记录，返回 run_id（供 events 关联）。"""
         with self._write_tx():
-            self._conn.execute(
+            cur = self._conn.execute(
                 "INSERT INTO runs (issue_id, model, prompt, status, output_len, elapsed_ms, error_kind, created_at) "
                 "VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))",
                 (issue_id, model, prompt, status, output_len, elapsed_ms, error_kind or None),
             )
+            return int(cur.lastrowid or 0)
+
+    # ---- events（OPT-4）----
+
+    @staticmethod
+    def _safe_payload(payload: dict) -> str:
+        """事件 payload 脱敏：剔除 token/key/secret，值一律转短字符串。"""
+        blocked = ("token", "key", "secret", "password", "authorization")
+        clean = {}
+        for k, v in (payload or {}).items():
+            if any(b in str(k).casefold() for b in blocked):
+                clean[k] = "<hidden>"
+            else:
+                s = str(v)
+                clean[k] = s[:200]
+        return json.dumps(clean, ensure_ascii=False)
+
+    def log_event(
+        self, kind: str, *, issue_id: str = "", run_id: int | None = None,
+        payload: dict | None = None, model: str = "", prompt_ver: str = "",
+    ) -> None:
+        """记录一条可观测事件；写失败只告警不抛出（观测不能阻断主流程）。"""
+        try:
+            with self._write_tx():
+                self._conn.execute(
+                    "INSERT INTO events (run_id, issue_id, kind, payload, model, prompt_ver, created_at) "
+                    "VALUES (?, ?, ?, ?, ?, ?, datetime('now'))",
+                    (run_id, issue_id, kind, self._safe_payload(payload or {}),
+                     model or None, prompt_ver or None),
+                )
+        except Exception as exc:  # noqa: BLE001
+            import logging
+
+            logging.getLogger("plane-agent").warning("事件写入失败: %s", exc)
+
+    def events(self, run_id: int | None = None, limit: int = 100) -> list[dict]:
+        """按时序返回事件；run_id 为空则返回最近 limit 条。"""
+        if run_id is not None:
+            cur = self._conn.execute(
+                "SELECT * FROM events WHERE run_id=? ORDER BY id ASC", (run_id,)
+            )
+        else:
+            cur = self._conn.execute(
+                "SELECT * FROM events ORDER BY id DESC LIMIT ?", (limit,)
+            )
+            rows = [dict(zip([c[0] for c in cur.description], r)) for r in cur.fetchall()]
+            return list(reversed(rows))  # 最近 N 条也按时间正序展示
+        return [dict(zip([c[0] for c in cur.description], r)) for r in cur.fetchall()]
 
     def recent_runs(self, limit: int = 20) -> list[dict]:
         cur = self._conn.execute("SELECT * FROM runs ORDER BY id DESC LIMIT ?", (limit,))
