@@ -25,7 +25,7 @@ from ..adapter.plane import PlaneClient, PlaneError
 from ..executors import get_executor
 from ..executors.base import ExecutionContext
 from ..models import gateway
-from . import router
+from . import notify, router
 from .state import StateStore
 from .text import (
     comment_plain,
@@ -555,10 +555,9 @@ class Worker:
         stop_heartbeat = threading.Event()
 
         def _heartbeat() -> None:
-            started_at = time.monotonic()
+            # TRUST-4：心跳属静默层，固定短文案，不逐分钟重复同一句长句。
             while not stop_heartbeat.wait(self._heartbeat_seconds):
-                mins = int((time.monotonic() - started_at) / 60)
-                progress.say(f"仍在处理，已运行 {mins} 分钟")
+                progress.say("处理中")
 
         hb = threading.Thread(target=_heartbeat, name=f"hb-{issue['id'][:8]}", daemon=True)
         hb.start()
@@ -1071,6 +1070,20 @@ class Worker:
                 # OPT-3 语义级熔断：状态写入反复不符的工单已转人工，停止自动领取。
                 if entry and entry.get("needs_human"):
                     log.warning("跳过 %s：已转 needs_human，等待人工介入", issue["id"][:8])
+                    # TRUST-4：只在本地事件日志写一条 alert，不新增评论、不刷屏。
+                    n = notify.notice(
+                        "needs_human", "工单等待人工介入",
+                        f"工单 {issue['id'][:8]} 已转 needs_human，本轮跳过自动重试",
+                    )
+                    self.store.log_event(
+                        "notice", issue_id=issue["id"],
+                        payload={
+                            "level": n.level,
+                            "title": n.title,
+                            "detail": n.detail,
+                            "surface": notify.should_surface(n.level, notify.DEFAULT_BUDGET),
+                        },
+                    )
                     continue
 
                 # 终态：不再处理

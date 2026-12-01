@@ -12,6 +12,9 @@
 - **TRUST-3 动作可撤销分级**：`tools/registry.py` 新增模块级 `REVERSIBILITY`（`web_search` / `read_issue` = `read_only`，`set_state` = `reversible`，`add_comment` = `irreversible`）与 `reversibility_of(name)`（未登记返回 `unknown`）。采用独立查询函数而非在 `tool_defs` 的 function dict 里塞自定义字段，避免 OpenAI 兼容 schema 被严格端点拒收；`validate` / `dispatch` 与工具 enum 均不变。`llm.py::_chat_with_tools` 在 dispatch 执行后把工具名写入 `runtime["tool_calls_done"]`，`run()` 与 worker 共用同一个 runtime 对象；`worker.py::_reversibility_note` 按实际调用记录给结论 next_step 追加提示（`set_state` → 可改回 `ready_state`；`add_comment` → 无法撤回、更正需追加评论），无写工具调用则不输出。未实现 undo API、未自动执行补偿。新增 `tests/test_reversibility.py` 7 项（分级表 / 查询函数 / schema 未污染 / runtime 记录 / 结论提示有与无）。
 - **TRUST-3 锚点差异**：清单注释称「新建评论无删除 API」，实际 `adapter/plane.py` 已有 `delete_comment`（v0.3.4 用于清理旧进度评论）。分级值 `irreversible` 不变，理由按代码修正为「评论对外可见后删除不等于撤销，更正只能追加」。
 - **TRUST-3 验证**：compileall OK、**122 项** unittest + **12/12** 评测通过。
+- **TRUST-4 通知分级**：新增 `core/notify.py`——`Notice(level, title, detail)` NamedTuple、`classify(kind)` 确定性查表（`progress_heartbeat`→silent、`conclusion`→summary、`needs_human`→alert、`state_mismatch`→alert、`plane_unreachable`→urgent，未知事件归 silent）、`should_surface(level, budget_left)`。分级规则：静默层只写日志、摘要层留待日报、告警层需预算余额、紧急层绕过预算硬限制（服务不可达与安全事件不得因日预算漏报）；本轮「触达」仅指本地 `notice` 事件，不接邮件 / IM / Webhook / 系统通知，不做跨日预算持久化。`worker.py` 的 `needs_human` 跳过分支写一条 alert notice 事件（level / title / detail / surface），不新增评论；心跳文案改为固定短文案「处理中」，`heartbeat_seconds` 保持默认 60。结论评论可见性与 `Human Review` 停点不变。新增 `tests/test_notify.py` 7 项（映射 / 预算 / NamedTuple / needs_human 事件 / 心跳文案静态扫描）。
+- **TRUST-4 验收差异**：清单验收条称「六类映射」，正文实际列出 5 个事件类型，按正文实现 5 类；验收第三条原写 `should_surface("urgent", 0) == False`，按同条括号内的实现指示改为「紧急层绕过预算」（返回 `True`），理由已在本条写明。
+- **TRUST-4 验证**：compileall OK、**129 项** unittest + **12/12** 评测通过。
 
 ## v0.5.6-alpha · 2026-12-01
 
