@@ -16,6 +16,7 @@ import logging
 import re
 
 from ..models import providers
+from . import guard as input_guard
 from ..core.text import issue_to_text
 from . import router
 
@@ -146,10 +147,13 @@ def triage_issue(
     other_brief = "\n".join(
         f"#{o.get('sequence_id')} {o.get('name', '')}" for o in others[:30] if o.get("id") != issue.get("id")
     )
+    # TRUST-1：分诊同样消费不可信的工单文本，run 内统一 key 包裹 + system 边界声明。
+    marker_key = input_guard.new_marker_key()
     user = (
-        f"工单标题：{issue.get('name', '')}\n"
-        f"工单描述：\n{issue_to_text(issue)[:2000]}\n\n"
-        f"已有工单（供查重参考）：\n{other_brief or '（无）'}"
+        f"工单标题：{input_guard.enclose_untrusted(str(issue.get('name', '')), marker_key)}\n"
+        f"工单描述：\n{input_guard.enclose_untrusted(issue_to_text(issue)[:2000], marker_key)}\n\n"
+        f"已有工单（供查重参考）：\n"
+        f"{input_guard.enclose_untrusted(other_brief or '（无）', marker_key)}"
     )
     try:
         data = providers.chat(
@@ -157,7 +161,7 @@ def triage_issue(
             llm_cfg.get("api_key", "lm-studio"),
             model,
             [
-                {"role": "system", "content": TRIAGE_SYSTEM},
+                {"role": "system", "content": TRIAGE_SYSTEM + input_guard.untrusted_notice(marker_key)},
                 {"role": "user", "content": user},
             ],
             max_tokens=600,

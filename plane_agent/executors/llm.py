@@ -6,6 +6,7 @@ import json
 import logging
 import time
 
+from ..core import guard as input_guard
 from ..core.text import issue_to_text
 from ..models import providers
 from ..tools import registry as tool_registry
@@ -41,7 +42,9 @@ class LLMExecutor(Executor):
         budget = ctx.max_tokens or int(llm_cfg.get("max_tokens", 1600))
         temperature = ctx.temperature if ctx.temperature is not None else float(llm_cfg.get("temperature", 0.3))
 
-        system = self._load_system(ctx)
+        # TRUST-1：本次 run 的随机标记 key；system 边界声明与所有不可信内容共用同一 key。
+        marker_key = input_guard.new_marker_key()
+        system = self._load_system(ctx) + input_guard.untrusted_notice(marker_key)
         # 只有路由显式开启 tools，且工具后端配好了 key，才挂工具定义。
         # 没配 key 时仍挂上（web_search 会返回「未配置」的明确文本），
         # 但记一条警告——这样不会静默地让模型以为自己能联网。
@@ -65,13 +68,15 @@ class LLMExecutor(Executor):
                 {
                     "role": "user",
                     "content": (
-                        f"{memory_block}工单标题：{issue['name']}\n\n工单描述：\n{issue_to_text(issue)}"
+                        f"{memory_block}工单标题："
+                        f"{input_guard.enclose_untrusted(str(issue['name']), marker_key)}\n\n"
+                        f"工单描述：\n{input_guard.enclose_untrusted(issue_to_text(issue), marker_key)}"
                     ),
                 },
             ]
             choice, tool_rounds = self._chat_with_tools(
                 base, api_key, model, messages, budget, temperature,
-                ctx.enable_thinking, use_tools, runtime,
+                ctx.enable_thinking, use_tools, runtime, marker_key,
             )
             content = (choice.get("message", {}).get("content") or "").strip()
             truncated = choice.get("finish_reason") == "length"
@@ -106,6 +111,7 @@ class LLMExecutor(Executor):
         enable_thinking: bool,
         use_tools: bool,
         runtime: dict | None = None,
+        marker_key: str | None = None,
     ) -> tuple[dict, int]:
         """带 function calling 循环的对话。返回 (最终 choice, 工具调用轮数)。
 
@@ -114,7 +120,10 @@ class LLMExecutor(Executor):
         - 参数错误（JSON 解析失败/缺必填/枚举非法）回填明确错误文本，定向重试一次；
           第二次仍错则抛 LLMError（fail loud），不让模型瞎编完成评论。
         - 达到 MAX_TOOL_ROUNDS 时把最后一条 tool 消息改为收敛提示，让模型基于已有信息作答。
+        TRUST-1：工具返回文本统一用本 run 的 marker 包裹后再回填 role=tool。
         """
+        # TRUST-1：run 未传 key 时（如单测直接调用）单独生成一个，保证同一次调用内一致。
+        wrap_key = marker_key or input_guard.new_marker_key()
         # OPT-3 预算级熔断：调用次数 + 墙钟时间双上限，老 config 用默认值。
         agent_cfg = (self.cfg or {}).get("agent", {})
         max_calls = max(1, int(agent_cfg.get("max_tool_calls", 6)))
@@ -252,7 +261,7 @@ class LLMExecutor(Executor):
                         })
                         if kind == "exec":
                             messages.append({
-                                "role": "tool", "tool_call_id": call_id, "name": name, "content": result,
+                                "role": "tool", "tool_call_id": call_id, "name": name, "content": input_guard.enclose_untrusted(str(result), wrap_key),
                             })
                             step_fused = True
                             break
@@ -261,7 +270,7 @@ class LLMExecutor(Executor):
                         consecutive_errors[k] = 0
 
                 messages.append({
-                    "role": "tool", "tool_call_id": call_id, "name": name, "content": result,
+                    "role": "tool", "tool_call_id": call_id, "name": name, "content": input_guard.enclose_untrusted(str(result), wrap_key),
                 })
             rounds += 1
 

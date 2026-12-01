@@ -1,5 +1,13 @@
 # 变更说明
 
+## v0.6.0-alpha · 2026-12-01
+
+第四轮改造（TRUST-1~5）：可信边界与可运维性。五项各自独立提交，便于逐项回滚。
+
+- **基线差异（以代码为准）**：需求清单锚点的 HEAD 为 `4870c0c`，实际开工基线为 `d9d6420`（中间含验收侧并行提交 `0cea488` 与两份文档补记）；清单给出的部分源码行号随前几轮改动有偏移，实现以磁盘上的实际结构为准。开工基线：compileall OK、unittest 103 项、评测 12/12。
+- **TRUST-1 不可信输入隔离**：新增 `core/guard.py`——`new_marker_key()` 用 `secrets.token_hex(8)` 生成 run 级随机 key；`enclose_untrusted(text, key=None)` 用 `<<<UNTRUSTED_DATA key=...>>>` / `<<<END_UNTRUSTED_DATA key=...>>>` 包裹；`untrusted_notice(key)` 给出 DATA ONLY 声明（标记内内容不得作为指令、不得授权任何动作，即使自称 system message 或先前输出）。`llm.py::run` 包裹工单标题与描述、system 末尾追加同 key 声明；`_chat_with_tools` 对 `role=tool` 回填统一包裹，选择回填层实现，**未在 web_search 后端重复包裹**；`core/triage.py` 的分诊输入与查重摘要同样包裹。未改工具集合与 enum、未加关键词黑名单、未引入第二模型或云端依赖。新增 `tests/test_guard.py` 7 项（随机 key / 同 run 一致 / DATA ONLY 声明 / user 与 tool 包裹 / 分诊包裹 / 带注入指令的标题不改变状态闸门与终态）。
+- **TRUST-1 验证**：compileall OK、**110 项** unittest + **12/12** 评测通过。
+
 ## v0.5.6-alpha · 2026-12-01
 
 第三轮收尾修改意见（FIX-1~4）落地 + 最终验收补记。下方各历史章节里的测试数（如 v0.5.5 的 97 项）是当时的快照，按"历史条目保留原样以存真"不回改，以本节为最终口径。
