@@ -1,5 +1,14 @@
 # 变更说明
 
+## v0.5.2-alpha · 2026-12-01
+
+第三轮改造 OPT-3：三级熔断——给小模型的工具循环加结构化边界。
+
+- **步骤级**：`_chat_with_tools` 按 `(工具名, 错误类型)` 统计连续失败；同一工具连续 2 次执行失败 → 追加收敛指令、停止重试，日志标 `熔断[步骤级]`。参数错误仍走 ADV-3 既有的"两次 fail loud"（语义不同，互不冲突）。
+- **预算级**：新增 `agent.max_tool_calls`（默认 6）与 `agent.max_run_seconds`（默认 900）；调用次数 / 墙钟时间触顶立即收敛，日志标 `熔断[预算级/次数|时间]`。`converge()` 统一把模型拉回"基于已有信息给结论"。
+- **语义级**：复用 OPT-2 的回查信号。issues 表加 `state_mismatch_count` / `needs_human` 两列（老库 ALTER 迁移）；状态回读不符累计到 `max_state_mismatches`（默认 2）→ 转 `needs_human` + `runs.error_kind='needs_human'`，`run_once` 跳过该工单停止自动重试。`clear_needs_human()` 供人工处理后放行。`needs_human` 只作 sqlite 标记，不新建 Plane 状态。
+- 新增 `tests/test_circuit_breaker.py` 7 项；全套 65 项通过，评测集 10/10。config.example.yaml 同步补三键。
+
 ## v0.5.1-alpha · 2026-12-01
 
 第三轮改造 OPT-2：运行时状态回查——不采信 API 200，回读 Plane 确认状态真的变了。

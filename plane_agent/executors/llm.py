@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 
 from ..core.text import issue_to_text
 from ..models import providers
@@ -105,8 +106,16 @@ class LLMExecutor(Executor):
           第二次仍错则抛 LLMError（fail loud），不让模型瞎编完成评论。
         - 达到 MAX_TOOL_ROUNDS 时把最后一条 tool 消息改为收敛提示，让模型基于已有信息作答。
         """
+        # OPT-3 预算级熔断：调用次数 + 墙钟时间双上限，老 config 用默认值。
+        agent_cfg = (self.cfg or {}).get("agent", {})
+        max_calls = max(1, int(agent_cfg.get("max_tool_calls", 6)))
+        max_seconds = max(1, int(agent_cfg.get("max_run_seconds", 900)))
+        started_at = time.monotonic()
         rounds = 0
-        bad_arg_retries = 0
+        calls_made = 0
+        bad_arg_retries = 0  # ADV-3：参数错误连续轮数，2 次 fail loud
+        # OPT-3 步骤级熔断：同一工具连续同类错误计数，达 2 次收敛。
+        consecutive_errors: dict[tuple[str, str], int] = {}
 
         def ask() -> dict:
             kwargs: dict = {}
@@ -120,7 +129,24 @@ class LLMExecutor(Executor):
             )
             return data["choices"][0]
 
-        for _ in range(MAX_TOOL_ROUNDS + 2):  # +2：给一次参数定向重试留位置
+        def converge(reason: str) -> dict:
+            """给模型一条明确的收敛指令，基于已有信息作答，不再调工具。"""
+            messages.append({
+                "role": "user",
+                "content": f"{reason}请基于已有信息给出结论，不要再调用工具。",
+            })
+            return ask()
+
+        for _ in range(MAX_TOOL_ROUNDS + 2):  # +2：给一次定向重试留位置
+            # OPT-3 预算级：墙钟时间 / 调用次数触顶，立即收敛（日志写级归因）。
+            elapsed = time.monotonic() - started_at
+            if elapsed >= max_seconds:
+                log.error("熔断[预算级/时间] 已运行 %.0fs ≥ %ds，强制收敛", elapsed, max_seconds)
+                return converge(f"已达到运行时间上限（{max_seconds} 秒）。"), rounds
+            if calls_made >= max_calls:
+                log.error("熔断[预算级/次数] 已调用 %d 次 ≥ %d，强制收敛", calls_made, max_calls)
+                return converge(f"已达到工具调用次数上限（{max_calls} 次）。"), rounds
+
             choice = ask()
             msg = choice.get("message", {}) or {}
             tool_calls = msg.get("tool_calls") or []
@@ -129,7 +155,7 @@ class LLMExecutor(Executor):
                 return choice, rounds
 
             if rounds >= MAX_TOOL_ROUNDS:
-                # 达到上限：把刚追加的 tool 消息改成收敛指令，再问一次让模型收尾。
+                # 轮次上限：把 tool 消息改成收敛文本，再问一次让模型收尾。
                 messages.append(msg)
                 for tc in tool_calls:
                     fn = tc.get("function", {}) or {}
@@ -139,11 +165,12 @@ class LLMExecutor(Executor):
                         "name": fn.get("name") or "",
                         "content": "已达到工具轮次上限，请基于已有信息给出结论，不要再调用工具。",
                     })
-                log.warning("达到工具循环上限 %d 轮，已提示模型收敛", MAX_TOOL_ROUNDS)
+                log.warning("熔断[轮次] 达到工具循环上限 %d 轮，已提示模型收敛", MAX_TOOL_ROUNDS)
                 return ask(), rounds
 
             messages.append(msg)
             round_has_bad_args = False
+            step_fused = False
             for tc in tool_calls:
                 fn = tc.get("function", {}) or {}
                 name = fn.get("name") or ""
@@ -154,23 +181,53 @@ class LLMExecutor(Executor):
                 except (ValueError, TypeError):
                     args = None
 
+                call_bad_args = False
+                exec_failed = False
                 if args is None:
                     result = "工具参数错误：无法解析为 JSON 对象，请修正后重试。"
+                    call_bad_args = True
                     round_has_bad_args = True
                 else:
-                    err = tool_registry.validate(name, args, runtime)
-                    if err:
-                        result = f"工具参数错误：{err}请修正后重试。"
+                    verr = tool_registry.validate(name, args, runtime)
+                    if verr:
+                        result = f"工具参数错误：{verr}请修正后重试。"
+                        call_bad_args = True
                         round_has_bad_args = True
                     else:
                         log.info("工具调用 %s(%s)", name, str(args)[:80])
                         result = tool_registry.dispatch(name, args, self.cfg, runtime)
+                        exec_failed = str(result).startswith("工具执行失败")
+
+                calls_made += 1
+                # OPT-3 步骤级：同一工具连续同类失败达 2 次 → 收敛（日志标级）。
+                # 参数错误走下方 ADV-3 的 fail-loud 语义；这里管执行失败。
+                kind = "exec" if exec_failed else ("args" if call_bad_args else "")
+                if kind:
+                    key = (name, kind)
+                    consecutive_errors[key] = consecutive_errors.get(key, 0) + 1
+                    if kind == "exec" and consecutive_errors[key] >= 2:
+                        log.error(
+                            "熔断[步骤级] 工具 %s 连续 %d 次执行失败，强制收敛",
+                            name, consecutive_errors[key],
+                        )
+                        messages.append({
+                            "role": "tool", "tool_call_id": call_id, "name": name, "content": result,
+                        })
+                        step_fused = True
+                        break
+                else:
+                    for k in [k for k in consecutive_errors if k[0] == name]:
+                        consecutive_errors[k] = 0
 
                 messages.append({
                     "role": "tool", "tool_call_id": call_id, "name": name, "content": result,
                 })
             rounds += 1
 
+            if step_fused:
+                return converge("工具连续执行失败，已停止重试。请如实说明未完成的部分，不要编造。"), rounds
+
+            # ADV-3 fail loud：参数错误连续两轮不合法 → 抛 LLMError（不让模型瞎编）。
             if round_has_bad_args:
                 bad_arg_retries += 1
                 if bad_arg_retries >= 2:

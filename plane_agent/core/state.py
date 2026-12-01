@@ -22,7 +22,9 @@ CREATE TABLE IF NOT EXISTS issues (
     skipped     TEXT,
     failed      INTEGER NOT NULL DEFAULT 0,
     seen_updated_at TEXT,
-    updated_at  TEXT
+    updated_at  TEXT,
+    state_mismatch_count INTEGER NOT NULL DEFAULT 0,
+    needs_human INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS runs (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -72,6 +74,14 @@ class StateStore:
         if "triaged" not in cols:
             self._conn.execute("ALTER TABLE issues ADD COLUMN triaged INTEGER NOT NULL DEFAULT 0")
             self._conn.commit()
+        # OPT-3 语义级熔断：老库补状态不符计数 + needs_human 标记列
+        for col, ddl in (
+            ("state_mismatch_count", "ALTER TABLE issues ADD COLUMN state_mismatch_count INTEGER NOT NULL DEFAULT 0"),
+            ("needs_human", "ALTER TABLE issues ADD COLUMN needs_human INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if col not in cols:
+                self._conn.execute(ddl)
+                self._conn.commit()
         # 向后兼容：老库没有 error_kind 列就补上（ADV-2 失败分类统计）
         run_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(runs)").fetchall()}
         if "error_kind" not in run_cols:
@@ -222,6 +232,51 @@ class StateStore:
     def delete_issue(self, issue_id: str) -> None:
         with self._write_tx():
             self._conn.execute("DELETE FROM issues WHERE issue_id = ?", (issue_id,))
+
+    # ---- 语义级熔断（OPT-3）----
+
+    def record_state_mismatch(self, issue_id: str, threshold: int = 2) -> bool:
+        """状态写入不符累计一次；达到阈值转 needs_human，返回是否刚转换。
+
+        转换后不再自动重试——需要人工介入（改工单/查 Plane）。
+        """
+        with self._write_tx():
+            before = self._conn.execute(
+                "SELECT state_mismatch_count, needs_human FROM issues WHERE issue_id = ?",
+                (issue_id,),
+            ).fetchone()
+            was_human = bool(before and before[1])
+            if was_human:
+                return False  # 已转人工，不重复累计
+            self._conn.execute(
+                "INSERT INTO issues (issue_id, state_mismatch_count) VALUES (?, 1) "
+                "ON CONFLICT(issue_id) DO UPDATE SET "
+                "state_mismatch_count = state_mismatch_count + 1",
+                (issue_id,),
+            )
+            count = self._conn.execute(
+                "SELECT state_mismatch_count FROM issues WHERE issue_id = ?", (issue_id,)
+            ).fetchone()[0]
+            if count >= threshold:
+                self._conn.execute(
+                    "UPDATE issues SET needs_human=1 WHERE issue_id = ?", (issue_id,)
+                )
+                return True  # 刚跨阈值
+            return False
+
+    def is_needs_human(self, issue_id: str) -> bool:
+        row = self._conn.execute(
+            "SELECT needs_human FROM issues WHERE issue_id = ?", (issue_id,)
+        ).fetchone()
+        return bool(row and row[0])
+
+    def clear_needs_human(self, issue_id: str) -> None:
+        """人工处理后清除标记，允许重新自动执行。"""
+        with self._write_tx():
+            self._conn.execute(
+                "UPDATE issues SET needs_human=0, state_mismatch_count=0 WHERE issue_id = ?",
+                (issue_id,),
+            )
 
     # ---- runs ----
 

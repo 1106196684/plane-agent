@@ -346,6 +346,8 @@ class Worker:
         self._heartbeat_seconds = max(10, int(self.agent_cfg.get("heartbeat_seconds", 60)))
         # OPT-2 状态回查：写入后回读 Plane 确认状态真的变了，默认开；关闭退回只信 API 返回码。
         self.verify_state_after_write = bool(self.agent_cfg.get("verify_state_after_write", True))
+        # OPT-3 语义级熔断：状态不符累计到这个次数转 needs_human，停止自动重试。
+        self.max_state_mismatches = max(1, int(self.agent_cfg.get("max_state_mismatches", 2)))
 
     def _label_names(self, project: dict) -> dict[str, str]:
         """项目标签 id → name 映射（缓存，避免每条工单都拉一次）。"""
@@ -825,6 +827,20 @@ class Worker:
             except Exception as exc:  # noqa: BLE001
                 err = _outbox_error(exc)
                 just_dead = self.store.mark_failed(op["id"], err)
+                # OPT-3 语义级：状态回读不符累计到阈值 → 转 needs_human，停止自动重试。
+                if isinstance(exc, StateMismatch) and payload.get("issue_id"):
+                    newly = self.store.record_state_mismatch(
+                        payload["issue_id"], self.max_state_mismatches
+                    )
+                    if newly:
+                        self.store.log_run(
+                            payload["issue_id"], "", "", "error", 0, 0,
+                            error_kind="needs_human",
+                        )
+                        log.error(
+                            "熔断[语义级] %s 状态连续 %d 次不符 → needs_human，停止自动重试",
+                            payload["issue_id"][:8], self.max_state_mismatches,
+                        )
                 log.warning("outbox 发送失败 %s: %s", op["idempotency_key"][:24], err)
                 # 重试耗尽：发一条可读提示（直写，不再入 outbox，避免递归）。
                 if just_dead and payload.get("issue_id"):
@@ -862,6 +878,10 @@ class Worker:
                 state_group = group_by_state.get(issue.get("state"))
                 state_name_cf = name_by_state.get(issue.get("state"), "")
                 entry = self.store.get_issue(issue["id"])
+                # OPT-3 语义级熔断：状态写入反复不符的工单已转人工，停止自动领取。
+                if entry and entry.get("needs_human"):
+                    log.warning("跳过 %s：已转 needs_human，等待人工介入", issue["id"][:8])
+                    continue
 
                 # 终态：不再处理
                 if state_group in {"completed", "cancelled"}:

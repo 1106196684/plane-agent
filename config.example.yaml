@@ -41,6 +41,11 @@ agent:
   # false = 退回旧行为：只信 API 返回码，供对照
   verify_state_after_write: true
 
+  # ---- 熔断预算（OPT-3）----
+  max_tool_calls: 6         # 单次执行最多调用工具 6 次，触顶收敛
+  max_run_seconds: 900      # 单次执行墙钟上限 15 分钟，触顶收敛
+  max_state_mismatches: 2   # 状态回读连续不符 2 次转 needs_human，停止自动重试
+
   # ---- 心跳：长任务期间每 N 秒更新一次进度评论（原地编辑，不刷屏）----
   heartbeat_seconds: 60
 
