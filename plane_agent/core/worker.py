@@ -1033,7 +1033,8 @@ class Worker:
             name_by_state = {s["id"]: (s.get("name") or "").strip().casefold() for s in states}
             ready_cf = self.ready_state.casefold()
             developing_cf = self.developing_state.casefold()
-            for issue in self.plane.issues(project["id"]):
+            project_issues = self.plane.issues(project["id"])
+            for issue in project_issues:
                 if self.bot_id not in (issue.get("assignees") or []):
                     continue
                 if issue.get("archived_at"):
@@ -1132,7 +1133,7 @@ class Worker:
                     self._mark_reply_seen(project["id"], issue["id"])
 
             if self.agent_cfg.get("reply_comments", True):
-                for issue in self.plane.issues(project["id"]):
+                for issue in project_issues:
                     if self.bot_id not in (issue.get("assignees") or []):
                         continue
                     if issue.get("archived_at"):
