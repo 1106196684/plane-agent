@@ -370,6 +370,18 @@ class Worker:
         # OPT-3 语义级熔断：状态不符累计到这个次数转 needs_human，停止自动重试。
         self.max_state_mismatches = max(1, int(self.agent_cfg.get("max_state_mismatches", 2)))
 
+    def _reversibility_note(self, runtime: dict | None) -> str:
+        """TRUST-3：按本次 run 实际调用过的写工具给出可撤销性提示；无记录则不输出。"""
+        from ..tools import registry as tool_registry
+
+        done = set((runtime or {}).get("tool_calls_done") or [])
+        parts: list[str] = []
+        if "set_state" in done and tool_registry.reversibility_of("set_state") == "reversible":
+            parts.append(f"本次状态变更可改回：把工单拖回 {self.ready_state}")
+        if "add_comment" in done and tool_registry.reversibility_of("add_comment") == "irreversible":
+            parts.append("本次评论已发出，无法撤回；如需更正请追加评论说明")
+        return " " + "；".join(parts) + "。" if parts else ""
+
     def _label_names(self, project: dict) -> dict[str, str]:
         """项目标签 id → name 映射（缓存，避免每条工单都拉一次）。"""
         pid = project["id"]
@@ -659,7 +671,8 @@ class Worker:
         conclusion = conclusion_html(
             "已完成，请过目",
             output,
-            f"如需返工：改工单描述或把状态改回 {self.ready_state}，我会自动重跑一次。",
+            f"如需返工：改工单描述或把状态改回 {self.ready_state}，我会自动重跑一次。"
+            + self._reversibility_note(ctx.runtime),
         )
         fingerprint = hashlib.sha256(conclusion.encode("utf-8")).hexdigest()[:16]
         # P2-1：正文前置隐藏指纹标记，flush 靠它识别"Plane 已收到但本地未标记"的评论。

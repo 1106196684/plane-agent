@@ -9,6 +9,9 @@
 - **TRUST-1 验证**：compileall OK、**110 项** unittest + **12/12** 评测通过。
 - **TRUST-2 弃答出口**：`core/verifier.py` 新增 `findings_to_handoff(findings)`，把机器判定转成逐行「待核实：{detail}（{evidence}）」清单，末尾固定「以上由自动校验给出，未采信模型自述」，纯函数、不调 LLM。`worker.py` 的校验失败与过短两条路径 headline 统一为「需要你确认几点」；校验失败 body 改为重新 `verify_output` 得到的具体 finding 清单，过短 body 给出实际正文字数与 20 字门槛（保留「太短」字面，既有评测断言不回归）。`log_verify` 增加 `abstained` 参数，仅 `after_reflection` 仍有 finding、`reflection_error`、`reflection_empty` 三类弃答路径写 `abstained: true`，`initial` 不写。`eval_cases.json` 校验失败用例只补 `comment_contains` 文案断言，状态断言与退回 Backlog / `SkipIssue` 行为不变。新增 `tests/test_handoff.py` 5 项（3 条 finding 逐行输出 / 移交评论文案 / 字数门槛 / abstained 事件 / 修正轮异常分支）。
 - **TRUST-2 验证**：compileall OK、**115 项** unittest + **12/12** 评测通过。
+- **TRUST-3 动作可撤销分级**：`tools/registry.py` 新增模块级 `REVERSIBILITY`（`web_search` / `read_issue` = `read_only`，`set_state` = `reversible`，`add_comment` = `irreversible`）与 `reversibility_of(name)`（未登记返回 `unknown`）。采用独立查询函数而非在 `tool_defs` 的 function dict 里塞自定义字段，避免 OpenAI 兼容 schema 被严格端点拒收；`validate` / `dispatch` 与工具 enum 均不变。`llm.py::_chat_with_tools` 在 dispatch 执行后把工具名写入 `runtime["tool_calls_done"]`，`run()` 与 worker 共用同一个 runtime 对象；`worker.py::_reversibility_note` 按实际调用记录给结论 next_step 追加提示（`set_state` → 可改回 `ready_state`；`add_comment` → 无法撤回、更正需追加评论），无写工具调用则不输出。未实现 undo API、未自动执行补偿。新增 `tests/test_reversibility.py` 7 项（分级表 / 查询函数 / schema 未污染 / runtime 记录 / 结论提示有与无）。
+- **TRUST-3 锚点差异**：清单注释称「新建评论无删除 API」，实际 `adapter/plane.py` 已有 `delete_comment`（v0.3.4 用于清理旧进度评论）。分级值 `irreversible` 不变，理由按代码修正为「评论对外可见后删除不等于撤销，更正只能追加」。
+- **TRUST-3 验证**：compileall OK、**122 项** unittest + **12/12** 评测通过。
 
 ## v0.5.6-alpha · 2026-12-01
 

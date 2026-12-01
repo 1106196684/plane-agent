@@ -53,7 +53,9 @@ class LLMExecutor(Executor):
 
         if use_tools and not is_configured(cfg):
             log.warning("路由开启了 tools 但未配置 TAVILY_API_KEY，搜索会返回降级提示")
-        runtime = ctx.runtime or {}
+        runtime = ctx.runtime if ctx.runtime is not None else {}
+        # TRUST-3：保证 executor 与 worker 看到同一个 runtime 对象，工具调用记录可回读。
+        ctx.runtime = runtime
 
         # OPT-5：同工单重跑时把三段式摘要前置注入（不塞全量历史）。
         from ..core.memory import memory_prompt_block
@@ -232,6 +234,9 @@ class LLMExecutor(Executor):
                         log.info("工具调用 %s(%s)", name, str(args)[:80])
                         emit("tool_call", {"tool": name, "args": str(args)[:120]})
                         result = tool_registry.dispatch(name, args, self.cfg, runtime)
+                        # TRUST-3：记录本次 run 实际执行过的工具名，供结论评论的可撤销性提示读取。
+                        if runtime is not None:
+                            runtime.setdefault("tool_calls_done", []).append(name)
                         exec_failed = str(result).startswith("工具执行失败")
                         emit("tool_result", {
                             "tool": name, "ok": not exec_failed,

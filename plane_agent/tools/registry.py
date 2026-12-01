@@ -21,6 +21,20 @@ log = logging.getLogger("plane-agent")
 # 允许的 enum 值（read_issue.fields）——固定集合，不自由填
 ISSUE_FIELDS = ("title", "description", "labels", "state", "comments")
 
+# TRUST-3：按「能不能撤销」给工具分级（不是给任务分级），写在工具定义附近，
+# 使所有使用该工具的调用方自动继承同一策略。不改动 tool_defs 的 OpenAI 兼容 schema。
+REVERSIBILITY = {
+    "web_search": "read_only",      # 只读，无副作用
+    "read_issue": "read_only",      # 只读，无副作用
+    "set_state": "reversible",      # 可通过 patch 改回
+    "add_comment": "irreversible",  # 评论对外可见后，删除不等于撤销；更正只能追加
+}
+
+
+def reversibility_of(name: str) -> str:
+    """返回工具的可撤销级别；未登记的工具返回 unknown，不猜测。"""
+    return REVERSIBILITY.get(name, "unknown")
+
 
 def _issue_fields_enum() -> list[str]:
     return list(ISSUE_FIELDS)
