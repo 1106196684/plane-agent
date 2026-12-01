@@ -397,6 +397,77 @@ class Worker:
             payload={"status": status, "elapsed_ms": elapsed_ms, "error": err[:120]},
         )
 
+    def _reflection_loop(
+        self, issue: dict, output: str, ctx, run_id: int | None, prompt_ver: str
+    ) -> tuple[str, bool]:
+        """OPT-6：verifier-grounded reflection——拿机器判定结果定向修正，上限 1 轮。
+
+        返回 (最终产出, 是否通过)。二次仍失败返回 False，由调用方走失败路径。
+        不采信模型自称完成，只认 verify_output 的确定性结果。
+        """
+        from .verifier import findings_to_feedback, verify_output
+        from ..models import providers
+
+        rounds = max(0, int(self.agent_cfg.get("reflection_rounds", 1)))
+        min_findings = max(1, int(self.agent_cfg.get("reflection_min_findings", 1)))
+        if rounds == 0:
+            return output, True  # 设 0 完全退回旧行为
+
+        findings = verify_output(issue, output)
+        def log_verify(findings_list, stage: str) -> None:
+            self.store.log_event(
+                "verify", issue_id=issue["id"], run_id=run_id,
+                payload={
+                    "stage": stage,
+                    "codes": [f.code for f in findings_list],
+                    "count": len(findings_list),
+                    "model": ctx.model or "",
+                    "prompt_ver": prompt_ver,
+                },
+            )
+
+        log_verify(findings, "initial")
+        if not findings or len(findings) < min_findings:
+            return output, True
+
+        llm_cfg = self.cfg.get("llm", {})
+        base = str(llm_cfg.get("base_url", "http://127.0.0.1:1234/v1")).rstrip("/")
+        api_key = str(llm_cfg.get("api_key", "lm-studio"))
+        model = ctx.model or str(llm_cfg.get("default_model", ""))
+        budget = int(llm_cfg.get("max_tokens", 1600))
+        # 修正轮：调低 temperature（默认 0.3 → 0.1），不挂工具，只做定向修改。
+        messages = [
+            {"role": "system", "content": (
+                "你是严格的交付物修订器。只按用户列出的具体问题修改内容，"
+                "不要道歉、不要解释改动、不要新增未要求的内容。"
+            )},
+            {"role": "user", "content": (
+                findings_to_feedback(findings) + "\n\n【原产出】\n" + output
+            )},
+        ]
+        try:
+            data = providers.chat(
+                base, api_key, model, messages,
+                max_tokens=budget, temperature=0.1, enable_thinking=False,
+            )
+            revised = str(
+                (data.get("choices", [{}])[0].get("message", {}).get("content") or "")
+            ).strip()
+        except Exception as exc:  # noqa: BLE001
+            log_verify([Finding("format_mismatch", "修正调用失败", str(exc)[:120])], "reflection_error")
+            log.warning("修正轮调用失败: %s", exc)
+            return output, False
+
+        if not revised:
+            log_verify([Finding("too_short", "修正后产出为空", "")], "reflection_empty")
+            return output, False
+
+        findings2 = verify_output(issue, revised)
+        log_verify(findings2, "after_reflection")
+        if findings2:
+            return revised, False  # 二次仍失败 → 交回人类，不采信自称完成
+        return revised, True
+
     # ---- 单条工单 ----
 
     def handle_issue(self, project: dict, issue: dict, states: list[dict]) -> None:
@@ -541,6 +612,26 @@ class Worker:
             if backlog:
                 self.plane.patch_issue(project["id"], issue["id"], {"state": backlog["id"]})
             raise SkipIssue("low_quality", output[:200])
+
+        # OPT-6：外部反馈驱动的自我修正——拿 verifier 的机器判定定向改一轮。
+        # 不采信模型自称完成；二次校验仍失败就走失败路径，不标完成、不发结论评论。
+        output, reflection_ok = self._reflection_loop(issue, output, ctx, run_id, prompt_ver)
+        if not reflection_ok:
+            log.warning("修正循环后仍有问题，转失败路径（不标高完成）")
+            progress.step(1, "fail")
+            self.plane.add_comment(
+                project["id"],
+                issue["id"],
+                conclusion_html(
+                    "这次产物没通过校验",
+                    "自动校验发现产出仍有具体问题（条数/格式/占位等），已记入本地事件日志。"
+                    "本轮不标完成，工单退回 Backlog。",
+                    "请把要什么产物、条数与格式写清楚，改完描述会自动重试。",
+                ),
+            )
+            if backlog:
+                self.plane.patch_issue(project["id"], issue["id"], {"state": backlog["id"]})
+            raise SkipIssue("verification_failed", output[:200])
 
         progress.step(2, "done")
 

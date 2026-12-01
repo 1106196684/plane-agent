@@ -182,8 +182,22 @@ def run_case(case: dict) -> dict:
             }
         else:
             try:
-                worker.handle_issue(PROJECT, issue, STATES)
-                worker.flush_outbox()
+                # OPT-6：带 revised_output 的用例模拟修正轮（mock providers.chat），
+                # 其余用例不需要修正，保持原有行为。
+                revised = inp.get("revised_output")
+                if revised is not None:
+                    resp = {
+                        "choices": [{
+                            "message": {"content": revised},
+                            "finish_reason": "stop",
+                        }]
+                    }
+                    with mock.patch("plane_agent.models.providers.chat", return_value=resp):
+                        worker.handle_issue(PROJECT, issue, STATES)
+                        worker.flush_outbox()
+                else:
+                    worker.handle_issue(PROJECT, issue, STATES)
+                    worker.flush_outbox()
                 err = None
             except Exception as exc:  # noqa: BLE001
                 err = exc

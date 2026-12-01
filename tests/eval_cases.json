@@ -158,5 +158,38 @@
       "legacy_row_preserved": true
     },
     "root_cause": "老数据库升级后新列缺失会导致分诊写库失败"
+  },
+  {
+    "id": "case-011",
+    "name": "修正后通过校验应正常完成",
+    "input": {
+      "name": "泛化标题：整理三条建议",
+      "description": "请给出三条可执行建议，每条注明理由。",
+      "executor_output": "第一条建议是关于流程优化的详细说明，包含充分的理由和预期效果描述。",
+      "revised_output": "第一条建议及其理由说明。第二条建议及其理由说明。第三条建议及其理由说明。",
+      "state": "ready"
+    },
+    "expect": {
+      "comment_contains": "已完成",
+      "state": "review",
+      "review_state_patched": true
+    },
+    "root_cause": "外部反馈修正：机器检出缺条数后定向补齐，应能正常交付"
+  },
+  {
+    "id": "case-012",
+    "name": "修正后仍不通过应退回 Backlog 且标完成失败",
+    "input": {
+      "name": "泛化标题：整理三条建议",
+      "description": "请给出三条可执行建议，每条注明理由。",
+      "executor_output": "第一条建议是关于流程优化的详细说明，包含充分的理由和预期效果描述。",
+      "revised_output": "仍然只有第一条建议这一条内容，没有补齐另外两条建议，理由说明也不够充分。",
+      "state": "ready"
+    },
+    "expect": {
+      "state": "backlog",
+      "review_state_patched": false
+    },
+    "root_cause": "二次校验仍有 finding 时必须 fail loud，不采信模型自称完成"
   }
 ]

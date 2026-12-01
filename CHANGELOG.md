@@ -1,5 +1,15 @@
 # 变更说明
 
+## v0.5.5-alpha · 2026-12-01
+
+第三轮改造 OPT-6：外部反馈驱动的自我修正（verifier-grounded reflection）。
+
+- **为什么不是"自查"**：ICLR 2024 证明拿掉外部反馈后纯内在自我纠正在所有模型/基准上准确率下降；ASU Blocksworld 自批评假阳性率 84%。因此修正是锚定机器可验证证据，不让 8B 自己判断对不对。吴恩达 agentic workflow 的增益也来自外部反馈（跑单测→把失败给模型→改），不是模型自评。
+- **`core/verifier.py`**：`verify_output(issue, output) -> list[Finding]`，5 类确定性规则（too_short / missing_item / format_mismatch / forbidden_meta / unresolved_placeholder），纯正则/计数/字符串比对，不调 LLM、不调 Plane API。`Finding` 含 code/detail/evidence；`findings_to_feedback` 把具体问题回填给模型（不是笼统"请改进"）。
+- **修正循环**：worker 完成段在 result_problem 之后插入，上限 1 轮（`agent.reflection_rounds` 默认 1，0 完全退回旧行为；`reflection_min_findings` 默认 1）。temperature 降到 0.1、不挂工具；二次 verify 仍有 finding → fail loud（退回 Backlog + 可读失败评论），不标高完成、不发"已完成"结论，不采信模型自称完成。
+- **事件埋点**：每次 verify 写 `verify` 事件（stage/codes/count/prompt_ver），OPT-4 trace 可回看；实测 initial 检出 → after_reflection 清零 → 状态回查三段齐全。
+- 新增 `tests/test_verifier.py` 12 项 + 评测集 2 条（修正后通过 / 修正后仍失败，runner 支持 `revised_output` 模拟修正轮）；全套 **97 项** unittest + **12/12** 评测通过。
+
 ## v0.5.4-alpha · 2026-12-01
 
 第三轮改造 OPT-5：记忆分层与上下文压缩——重跑时带历史，但不塞全量、不引向量库。
