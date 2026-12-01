@@ -1,5 +1,17 @@
 # 变更说明
 
+## v0.5.6-alpha · 2026-12-01
+
+第三轮收尾修改意见（FIX-1~4）落地 + 最终验收补记。下方各历史章节里的测试数（如 v0.5.5 的 97 项）是当时的快照，按"历史条目保留原样以存真"不回改，以本节为最终口径。
+
+- **FIX-1｜修正轮异常分支 `NameError`**（`b21b4e7`）：`worker.py` 的 `log_verify()` 原假设 findings 为字符串列表，修正轮异常分支传 `["reflection_error"]` / `["reflection_empty"]` 时会触发 `NameError`。改为 `getattr(f, "code", f)` 兼容 `Finding` 对象与字符串，异常/空结果分支显式传 code 字符串。直接采纳验收方已验证的就地修改，未重写实现。
+- **FIX-2｜prompt 首段空行**：`llm.py::DEFAULT_SYSTEM` 首段末尾补 `\n\n`，与 `prompts/default.md` 严格逐行一致。原 hygiene 测试用 norm 过滤空行所以补前也通过，故新增严格逐行比对测试锁定不回退。
+- **FIX-3｜args 连续失败可追溯（折中实现）**：参数错误连续 2 次也写 `熔断[步骤级]` 日志 + `error` 事件（payload 带 `error_kind: args`），OPT-4 的 `trace` 可回看；但停止方式仍保持 ADV-3 的 fail loud，仅执行失败（exec）走 `step_fused` 收敛。原因：按意见字面去掉 `kind=='exec'` 限定会让既有 `test_bad_args_twice_fails_loud` 抛 `StopIteration` 且不再抛 `LLMError`，属于改变熔断语义的骨架级决策；故保留语义、只满足"可观测"的真实诉求。若日后要严格按字面实现，需同步调整该既有测试期望。
+- **FIX-4｜默认配置补齐**：`_default_cfg()["agent"]` 补 `verify_state_after_write` / `max_tool_calls` / `max_run_seconds` / `max_state_mismatches` / `memory_window` / `reflection_rounds` / `reflection_min_findings` 共 **7** 项（意见列 6 项，实扫发现 `max_state_mismatches` 同属疏漏，一并补），与 `config.example.yaml` 逐项一致；老 `config.json` 不改也能继承默认值，显式覆盖优先。
+- **回归**：新增 `tests/test_final_fixes.py` 6 项（严格 prompt 比对 / 无围栏 / args 熔断日志+事件+fail loud / exec 仍收敛 / 老配置继承 / 显式覆盖优先）。
+- **最终验收**：`compileall` OK、**103 项** unittest + **12/12** 评测全绿；凭证与隐私模式扫描零命中，`config.json`、`state/` 仍未追踪；补记时（本次文档提交前）`origin/main` = 本地 HEAD = `e5113f7`，工作区干净；外部验收通过。
+- **附：文档编号约定**。`REQ-*` = 第一轮工作流升级需求、`ADV-*` = 第二轮进阶改造三件、`OPT-*` = 第三轮优化、`FIX-*` = 第三轮收尾验收修改；`P0/P1/P2-1` 是验收意见里的优先级/缺陷号。这些只是本仓库文档的编号，不是 Git tag，也不是代码模块名；仓库未打 tag，`v0.x` 为 CHANGELOG 章节号。README 未单列 FIX 条目，收尾改动以本节为准。
+
 ## v0.5.5-alpha · 2026-12-01
 
 第三轮改造 OPT-6：外部反馈驱动的自我修正（verifier-grounded reflection）。
