@@ -141,3 +141,14 @@ def findings_to_feedback(findings: list[Finding]) -> str:
         lines.append(f"{i}. [{f.code}] {f.detail}（{f.evidence}）")
     lines.append("修改后只输出修订后的完整成品，不要解释你改了什么。")
     return "\n".join(lines)
+
+
+def findings_to_handoff(findings: list[Finding]) -> str:
+    """TRUST-2：把机器判定结果转成给用户的移交文本（不调 LLM、不改判定规则）。
+
+    与 findings_to_feedback 的区别：后者给模型下修正指令，前者给人列待核实项，
+    用于弃答路径。末尾固定声明结论来源，不采信模型自述。
+    """
+    lines = [f"待核实：{f.detail}（{f.evidence}）" for f in findings]
+    lines.append("以上由自动校验给出，未采信模型自述。")
+    return "\n".join(lines)

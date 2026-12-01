@@ -187,6 +187,7 @@
       "state": "ready"
     },
     "expect": {
+      "comment_contains": "需要你确认几点",
       "state": "backlog",
       "review_state_patched": false
     },

@@ -14,6 +14,7 @@ import hashlib
 import html as html_lib
 import logging
 import os
+import re
 import threading
 import time
 import traceback
@@ -414,18 +415,21 @@ class Worker:
             return output, True  # 设 0 完全退回旧行为
 
         findings = verify_output(issue, output)
-        def log_verify(findings_list, stage: str) -> None:
+        def log_verify(findings_list, stage: str, abstained: bool = False) -> None:
             # Finding 对象与本模块的异常路径字符串都能记：只取 code 字段。
             codes = [getattr(f, "code", f) for f in findings_list]
+            payload = {
+                "stage": stage,
+                "codes": codes,
+                "count": len(codes),
+                "model": ctx.model or "",
+                "prompt_ver": prompt_ver,
+            }
+            # TRUST-2：仅弃答（校验未通过）路径标 abstained，供后续统计弃答率。
+            if abstained:
+                payload["abstained"] = True
             self.store.log_event(
-                "verify", issue_id=issue["id"], run_id=run_id,
-                payload={
-                    "stage": stage,
-                    "codes": codes,
-                    "count": len(codes),
-                    "model": ctx.model or "",
-                    "prompt_ver": prompt_ver,
-                },
+                "verify", issue_id=issue["id"], run_id=run_id, payload=payload,
             )
 
         log_verify(findings, "initial")
@@ -457,16 +461,16 @@ class Worker:
             ).strip()
         except Exception as exc:  # noqa: BLE001
             # 只传字符串 code，不构造 Finding（模块未导入该类，构造会抛 NameError）。
-            log_verify(["reflection_error"], "reflection_error")
+            log_verify(["reflection_error"], "reflection_error", abstained=True)
             log.warning("修正轮调用失败: %s", exc)
             return output, False
 
         if not revised:
-            log_verify(["reflection_empty"], "reflection_empty")
+            log_verify(["reflection_empty"], "reflection_empty", abstained=True)
             return output, False
 
         findings2 = verify_output(issue, revised)
-        log_verify(findings2, "after_reflection")
+        log_verify(findings2, "after_reflection", abstained=bool(findings2))
         if findings2:
             return revised, False  # 二次仍失败 → 交回人类，不采信自称完成
         return revised, True
@@ -601,14 +605,20 @@ class Worker:
 
         quality = result_problem(output)
         if quality:
-            log.warning("产出过短（%d 字），不标完成", len(output.replace(" ", "")))
+            body_text = "\n".join(
+                ln for ln in output.splitlines() if not ln.strip().startswith("待确认")
+            )
+            body_chars = len(re.sub(r"\s", "", body_text))
+            log.warning("产出过短（%d 字），不标完成", body_chars)
+            # TRUST-2：弃答渲染成移交，展示实际字数与门槛；不写失败/故障字样。
             # REQ-5：过短也只发一条评论（不再发「产出」+「不合格」两条）。
             self.plane.add_comment(
                 project["id"],
                 issue["id"],
                 conclusion_html(
-                    "这次产物太短，先不标完成",
-                    output,
+                    "需要你确认几点",
+                    f"待核实：产出正文 {body_chars} 字，低于 20 字门槛（太短）。"
+                    f"\n\n原产出：\n{output}",
                     "工单已退回 Backlog。请把要什么产物、什么格式、可参考的素材写进描述，改完会自动再试。",
                 ),
             )
@@ -617,18 +627,21 @@ class Worker:
             raise SkipIssue("low_quality", output[:200])
 
         # OPT-6：外部反馈驱动的自我修正——拿 verifier 的机器判定定向改一轮。
-        # 不采信模型自称完成；二次校验仍失败就走失败路径，不标完成、不发结论评论。
+        # 不采信模型自称完成；二次校验仍失败就走移交路径，不标完成、不发完成结论。
         output, reflection_ok = self._reflection_loop(issue, output, ctx, run_id, prompt_ver)
         if not reflection_ok:
-            log.warning("修正循环后仍有问题，转失败路径（不标高完成）")
+            log.warning("修正循环后仍有问题，转移交路径（不标高完成）")
             progress.step(1, "fail")
+            # TRUST-2：重新 verify 最终产出，把具体 finding 交给用户核实，而非笼统描述。
+            from .verifier import findings_to_handoff, verify_output
+
+            handoff = findings_to_handoff(verify_output(issue, output))
             self.plane.add_comment(
                 project["id"],
                 issue["id"],
                 conclusion_html(
-                    "这次产物没通过校验",
-                    "自动校验发现产出仍有具体问题（条数/格式/占位等），已记入本地事件日志。"
-                    "本轮不标完成，工单退回 Backlog。",
+                    "需要你确认几点",
+                    handoff,
                     "请把要什么产物、条数与格式写清楚，改完描述会自动重试。",
                 ),
             )
