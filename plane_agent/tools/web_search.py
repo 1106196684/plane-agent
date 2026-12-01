@@ -21,30 +21,7 @@ log = logging.getLogger("plane-agent")
 
 TAVILY_SEARCH_URL = "https://api.tavily.com/search"
 
-# OpenAI 兼容的 function calling 定义。qwen3-8b 已实测能正确输出该 tool_calls。
-TOOL_DEFS: list[dict] = [
-    {
-        "type": "function",
-        "function": {
-            "name": "web_search",
-            "description": (
-                "Search the internet for up-to-date or factual information. "
-                "Use this when the answer needs real-time facts, public records, "
-                "news, or anything you cannot be certain about from training data."
-            ),
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "query": {
-                        "type": "string",
-                        "description": "The search query in Chinese or English.",
-                    }
-                },
-                "required": ["query"],
-            },
-        },
-    }
-]
+# 工具定义已集中到 tools/registry.py（ADV-3）；本模块只负责 web_search 后端执行。
 
 
 def api_key(cfg: dict) -> str:

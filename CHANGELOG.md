@@ -1,5 +1,16 @@
 # 变更说明
 
+## v0.4.2-alpha · 2026-12-01
+
+ADV-3：ACI 工具接口设计——把工具从"一间乱仓库"改成"分好格子的小工具箱"。
+
+- **注册表** `tools/registry.py`：集中定义 4 个工具（web_search / read_issue / set_state / add_comment），`TOOL_DEFS` 从 `web_search.py` 挪走；`llm.py` 不再硬编码工具名判断，改从 registry 取定义和分发。每个工具参数 ≤3；分类参数用 enum（`read_issue.fields` 固定集合、`set_state.state` 从当前项目实际状态动态生成）。刻意不做万能 `plane_api`。
+- **参数校验 + 一次定向重试**：JSON 解析失败 / 缺必填 / 枚举值非法 → 不静默 `{}`，回填明确错误文本给模型重试一次；第二次仍非法 → 抛 `LLMError` fail loud（由 worker 失败分支发可读评论 + 退回），不让模型瞎编完成。
+- **运行时注入**：`ExecutionContext` 加 `runtime` 字段，worker 在路由后注入 plane/issue/project/states；只有开启工具的路由会用。工具后端异常一律返回明确失败文本、不抛异常（照抄 web_search 降级模式）。
+- **有界循环收敛**：保留 `MAX_TOOL_ROUNDS`，达到上限时把最后一条 tool 消息改为"已达到工具轮次上限，请基于已有信息给出结论"，再问一次让模型收尾，而非硬截断。
+- **约束解码（可选第4点）跳过**：未验证 LM Studio 端点对严格 JSON Schema 的支持，按需求不为此换推理后端；形状校验已有，语义校验（第3点）不可省。
+- 新增 `tests/test_tool_registry.py` 7 项；全套 44 项通过，评测集 10/10。web_search 现有行为（配 key 出结果 / 未配返回降级文本）回归测试通过。
+
 ## v0.4.1-alpha · 2026-12-01
 
 ADV-2：失败驱动的回归评测集（错题本），断言最终可观测状态、不采信 agent 自述。

@@ -24,6 +24,7 @@ class ExecutionContext:
     prompt_template: Optional[str] = None  # prompts/*.md 的路径（相对 prompts 目录）
     enable_thinking: bool = False
     enable_tools: bool = False              # 是否允许 agentic 工具调用（如联网搜索）
+    runtime: Optional[dict] = None          # ADV-3 工具运行时：plane/issue/project/states，由 worker 注入
 
 
 class Executor(ABC):

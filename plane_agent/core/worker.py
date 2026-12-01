@@ -375,6 +375,14 @@ class Worker:
         # 路由：决定 executor 用哪个模型 / prompt
         label_names = self._label_names(project)
         ctx: ExecutionContext = router.resolve_context(issue, self.cfg, label_names)
+        # ADV-3：给工具执行器注入运行时（Plane 连接 + 当前工单/项目/状态）。
+        # 只有开启工具的路由会用；不开启时这段只是挂个 dict，零副作用。
+        ctx.runtime = {
+            "plane": self.plane,
+            "issue": issue,
+            "project": project,
+            "states": states,
+        }
         executor = get_executor(self.cfg.get("executor", "llm"), self.cfg)
 
         # 按工单实际路由到的模型确保已加载（调研等路由会切到非默认模型）

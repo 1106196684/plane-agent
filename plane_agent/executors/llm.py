@@ -7,7 +7,7 @@ import logging
 
 from ..core.text import issue_to_text
 from ..models import providers
-from ..tools.web_search import TOOL_DEFS, web_search as run_web_search
+from ..tools import registry as tool_registry
 from .base import ExecutionContext, Executor
 
 log = logging.getLogger("plane-agent")
@@ -49,6 +49,7 @@ class LLMExecutor(Executor):
 
         if use_tools and not is_configured(cfg):
             log.warning("路由开启了 tools 但未配置 TAVILY_API_KEY，搜索会返回降级提示")
+        runtime = ctx.runtime or {}
 
         for attempt in range(2):
             messages = [
@@ -59,7 +60,8 @@ class LLMExecutor(Executor):
                 },
             ]
             choice, tool_rounds = self._chat_with_tools(
-                base, api_key, model, messages, budget, temperature, ctx.enable_thinking, use_tools
+                base, api_key, model, messages, budget, temperature,
+                ctx.enable_thinking, use_tools, runtime,
             )
             content = (choice.get("message", {}).get("content") or "").strip()
             truncated = choice.get("finish_reason") == "length"
@@ -93,64 +95,93 @@ class LLMExecutor(Executor):
         temperature: float,
         enable_thinking: bool,
         use_tools: bool,
+        runtime: dict | None = None,
     ) -> tuple[dict, int]:
         """带 function calling 循环的对话。返回 (最终 choice, 工具调用轮数)。
 
-        循环：模型输出 tool_calls → 本地执行工具 → 以 role=tool 回填 → 再请求，
-        直到模型不再要求调用工具，或达到 MAX_TOOL_ROUNDS。
+        ADV-3：
+        - 工具定义与分发从 registry 取，不再硬编码工具名。
+        - 参数错误（JSON 解析失败/缺必填/枚举非法）回填明确错误文本，定向重试一次；
+          第二次仍错则抛 LLMError（fail loud），不让模型瞎编完成评论。
+        - 达到 MAX_TOOL_ROUNDS 时把最后一条 tool 消息改为收敛提示，让模型基于已有信息作答。
         """
         rounds = 0
-        for _ in range(MAX_TOOL_ROUNDS + 1):
+        bad_arg_retries = 0
+
+        def ask() -> dict:
             kwargs: dict = {}
             if use_tools:
-                kwargs["tools"] = TOOL_DEFS
+                kwargs["tools"] = tool_registry.tool_defs(runtime)
                 kwargs["tool_choice"] = "auto"
             data = providers.chat(
-                base,
-                api_key,
-                model,
-                messages,
-                max_tokens=budget,
-                temperature=temperature,
-                enable_thinking=enable_thinking,
-                **kwargs,
+                base, api_key, model, messages,
+                max_tokens=budget, temperature=temperature,
+                enable_thinking=enable_thinking, **kwargs,
             )
-            choice = data["choices"][0]
+            return data["choices"][0]
+
+        for _ in range(MAX_TOOL_ROUNDS + 2):  # +2：给一次参数定向重试留位置
+            choice = ask()
             msg = choice.get("message", {}) or {}
             tool_calls = msg.get("tool_calls") or []
 
-            # 没有工具调用，或已达到循环上限 → 收敛，返回当前 choice
-            if not tool_calls or rounds >= MAX_TOOL_ROUNDS:
-                if tool_calls and rounds >= MAX_TOOL_ROUNDS:
-                    log.warning("达到工具循环上限 %d 轮，强制收敛", MAX_TOOL_ROUNDS)
+            if not tool_calls:
                 return choice, rounds
 
-            # 把模型带 tool_calls 的回复原样追加进上下文
+            if rounds >= MAX_TOOL_ROUNDS:
+                # 达到上限：把刚追加的 tool 消息改成收敛指令，再问一次让模型收尾。
+                messages.append(msg)
+                for tc in tool_calls:
+                    fn = tc.get("function", {}) or {}
+                    messages.append({
+                        "role": "tool",
+                        "tool_call_id": tc.get("id") or "call_0",
+                        "name": fn.get("name") or "",
+                        "content": "已达到工具轮次上限，请基于已有信息给出结论，不要再调用工具。",
+                    })
+                log.warning("达到工具循环上限 %d 轮，已提示模型收敛", MAX_TOOL_ROUNDS)
+                return ask(), rounds
+
             messages.append(msg)
+            round_has_bad_args = False
             for tc in tool_calls:
                 fn = tc.get("function", {}) or {}
-                name = fn.get("name")
+                name = fn.get("name") or ""
                 call_id = tc.get("id") or "call_0"
+                raw_args = fn.get("arguments")
                 try:
-                    args = json.loads(fn.get("arguments") or "{}")
+                    args = json.loads(raw_args) if isinstance(raw_args, str) else (raw_args or {})
                 except (ValueError, TypeError):
-                    args = {}
-                query = str(args.get("query") or "")
+                    args = None
 
-                if name == "web_search":
-                    log.info("工具调用 web_search(%s)", query[:80])
-                    result = run_web_search(query, self.cfg)
+                if args is None:
+                    result = "工具参数错误：无法解析为 JSON 对象，请修正后重试。"
+                    round_has_bad_args = True
                 else:
-                    log.warning("未知工具调用 %s，跳过", name)
-                    result = f"未知工具：{name}，本次未执行。"
+                    err = tool_registry.validate(name, args, runtime)
+                    if err:
+                        result = f"工具参数错误：{err}请修正后重试。"
+                        round_has_bad_args = True
+                    else:
+                        log.info("工具调用 %s(%s)", name, str(args)[:80])
+                        result = tool_registry.dispatch(name, args, self.cfg, runtime)
 
-                messages.append(
-                    {"role": "tool", "tool_call_id": call_id, "name": name, "content": result}
-                )
+                messages.append({
+                    "role": "tool", "tool_call_id": call_id, "name": name, "content": result,
+                })
             rounds += 1
 
-        # 理论不可达（循环内已 return），兜底
-        return choice, rounds
+            if round_has_bad_args:
+                bad_arg_retries += 1
+                if bad_arg_retries >= 2:
+                    raise providers.LLMError(
+                        "工具参数连续两次不合法，已停止执行以避免模型编造结果。"
+                        "请检查路由的 prompt 是否清楚说明了工具参数格式。"
+                    )
+                log.warning("工具参数不合法，定向重试一次（第 %d 次）", bad_arg_retries)
+
+        # 兜底（理论不可达）
+        return ask(), rounds
 
     def _load_system(self, ctx: ExecutionContext) -> str:
         """优先读路由指定的 prompt 模板，否则用默认硬规则。
