@@ -9,7 +9,8 @@
 - **FIX-3｜args 连续失败可追溯（折中实现）**：参数错误连续 2 次也写 `熔断[步骤级]` 日志 + `error` 事件（payload 带 `error_kind: args`），OPT-4 的 `trace` 可回看；但停止方式仍保持 ADV-3 的 fail loud，仅执行失败（exec）走 `step_fused` 收敛。原因：按意见字面去掉 `kind=='exec'` 限定会让既有 `test_bad_args_twice_fails_loud` 抛 `StopIteration` 且不再抛 `LLMError`，属于改变熔断语义的骨架级决策；故保留语义、只满足"可观测"的真实诉求。若日后要严格按字面实现，需同步调整该既有测试期望。
 - **FIX-4｜默认配置补齐**：`_default_cfg()["agent"]` 补 `verify_state_after_write` / `max_tool_calls` / `max_run_seconds` / `max_state_mismatches` / `memory_window` / `reflection_rounds` / `reflection_min_findings` 共 **7** 项（意见列 6 项，实扫发现 `max_state_mismatches` 同属疏漏，一并补），与 `config.example.yaml` 逐项一致；老 `config.json` 不改也能继承默认值，显式覆盖优先。
 - **回归**：新增 `tests/test_final_fixes.py` 6 项（严格 prompt 比对 / 无围栏 / args 熔断日志+事件+fail loud / exec 仍收敛 / 老配置继承 / 显式覆盖优先）。
-- **最终验收**：`compileall` OK、**103 项** unittest + **12/12** 评测全绿；凭证与隐私模式扫描零命中，`config.json`、`state/` 仍未追踪；补记时（本次文档提交前）`origin/main` = 本地 HEAD = `e5113f7`，工作区干净；外部验收通过。
+- **最终验收**：`compileall` OK、**103 项** unittest + **12/12** 评测全绿；凭证与隐私模式扫描零命中，`config.json`、`state/` 仍未追踪；11:05 复核时 `origin/main` = 本地 HEAD = `e5113f7`、工作区干净；外部验收通过。
+- **同期并行提交**：`0cea488 perf: reuse fetched issue list between handling and reply loops`（11:07 推送，不属于 FIX 清单范围）。`worker.py` 将 `plane.issues()` 的结果复用给处理循环与回复循环，每轮少一次项目工单列表 API 调用。本节仅作事实补记，未改动该实现；本仓库文档章节的父提交已包含它。
 - **附：文档编号约定**。`REQ-*` = 第一轮工作流升级需求、`ADV-*` = 第二轮进阶改造三件、`OPT-*` = 第三轮优化、`FIX-*` = 第三轮收尾验收修改；`P0/P1/P2-1` 是验收意见里的优先级/缺陷号。这些只是本仓库文档的编号，不是 Git tag，也不是代码模块名；仓库未打 tag，`v0.x` 为 CHANGELOG 章节号。README 未单列 FIX 条目，收尾改动以本节为准。
 
 ## v0.5.5-alpha · 2026-12-01
