@@ -15,6 +15,21 @@
 - **TRUST-4 通知分级**：新增 `core/notify.py`——`Notice(level, title, detail)` NamedTuple、`classify(kind)` 确定性查表（`progress_heartbeat`→silent、`conclusion`→summary、`needs_human`→alert、`state_mismatch`→alert、`plane_unreachable`→urgent，未知事件归 silent）、`should_surface(level, budget_left)`。分级规则：静默层只写日志、摘要层留待日报、告警层需预算余额、紧急层绕过预算硬限制（服务不可达与安全事件不得因日预算漏报）；本轮「触达」仅指本地 `notice` 事件，不接邮件 / IM / Webhook / 系统通知，不做跨日预算持久化。`worker.py` 的 `needs_human` 跳过分支写一条 alert notice 事件（level / title / detail / surface），不新增评论；心跳文案改为固定短文案「处理中」，`heartbeat_seconds` 保持默认 60。结论评论可见性与 `Human Review` 停点不变。新增 `tests/test_notify.py` 7 项（映射 / 预算 / NamedTuple / needs_human 事件 / 心跳文案静态扫描）。
 - **TRUST-4 验收差异**：清单验收条称「六类映射」，正文实际列出 5 个事件类型，按正文实现 5 类；验收第三条原写 `should_surface("urgent", 0) == False`，按同条括号内的实现指示改为「紧急层绕过预算」（返回 `True`），理由已在本条写明。
 - **TRUST-4 验证**：compileall OK、**129 项** unittest + **12/12** 评测通过。
+- **TRUST-5 Prompt 版本化**：三个模板文件头部加统一格式 HTML 注释块（用途 / 设计要点 / 关联评测 / 最后评审），写明反直觉但不能删的写法（生成侧不写代码围栏字面量、不放动态时间戳、信息不足仍直接产出并写「待确认」）；`DEFAULT_SYSTEM` 常量与 `default.md` 保持严格逐行一致（含空行），FIX-2 的严格比对测试不回归。新增 `tests/test_prompt_version.py` 3 项（注释块字段齐全 / 注释块无围栏与时间戳 / 三模板版本 hash 稳定且互异）与 `scripts/check_prompt.py` 一键入口：先跑评测集，再跑 prompt 卫生 + 版本注释两组测试，任一步非 0 即失败——**改 prompt 后必跑此脚本**。`_prompt_version` 的 hash 算法不变，评测 runner 判定逻辑不变；不做自动 A/B、灰度路由、tag 自动化。
+- **TRUST-5 锚点差异**：清单给的 `最后评审: YYYY-MM-DD` 与既有 `test_no_dynamic_timestamp_or_date`（禁止具体日期/时钟，避免 KV cache 失效）冲突，按代码约束改为「见 Git 提交历史（具体日期不入 prompt）」，字段本身保留；验收要求「用途: / 关联评测:」两个必填字段齐全，已满足。清单建议 `.sh` 脚本，按本机 Windows 环境改用等价 Python 入口。
+- **TRUST-5 验证**：compileall OK、**132 项** unittest + **12/12** 评测通过；`python scripts/check_prompt.py` 实跑输出 `12/12 passed` 与 9 项 prompt 测试 OK。
+
+### Prompt 变更记录
+
+每次改 prompt 必须登记：版本号（模板内容 sha256 前 8 位）、行为意图、评测结果。历史条目不改。
+
+| 版本（短 hash） | 模板 | 行为意图 | 评测结果 |
+|---|---|---|---|
+| `830b6c92` | default | 增加设计意图注释块，明确生成侧围栏/时间戳禁令与「待确认」规则的理由；规则正文不变 | 12/12 passed、132 项 unittest、`check_prompt.py` OK |
+| `07f117df` | code | 增加设计意图注释块，记录代码块属交付物格式、离线假设写法；规则正文不变 | 同上 |
+| `17c68035` | research | 增加设计意图注释块，记录联网查证与五段结构的判定依赖；规则正文不变 | 同上 |
+
+> 需要回答「某日线上跑的是哪版 prompt」时手动打 Git tag；本轮未做 tag 自动化。
 
 ## v0.5.6-alpha · 2026-12-01
 
