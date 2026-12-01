@@ -274,12 +274,18 @@ def error_kind_of(exc: Exception) -> str:
     return "other"
 
 
+class StateMismatch(Exception):
+    """OPT-2：Plane 返回 200 但回读状态与目标不一致，不能当成功。"""
+
+
 def _outbox_error(exc: Exception) -> str:
     """outbox 发送失败的可读原因——这里的对象是 Plane 服务，不是本地模型。"""
     from ..adapter.plane import PlaneError
 
     text = str(exc)
     low = text.casefold()
+    if isinstance(exc, StateMismatch):
+        return f"状态写入未生效（回读不符），稍后自动重试：{text}"
     if isinstance(exc, PlaneError) or "http " in low:
         if "429" in text:
             return "Plane 触发了限流，稍后会自动重试。"
@@ -338,6 +344,8 @@ class Worker:
         self.clarifying_state = (self.agent_cfg.get("clarifying_state") or "Clarifying").strip()
         # REQ-4 心跳间隔（秒），至少 10 秒避免刷屏
         self._heartbeat_seconds = max(10, int(self.agent_cfg.get("heartbeat_seconds", 60)))
+        # OPT-2 状态回查：写入后回读 Plane 确认状态真的变了，默认开；关闭退回只信 API 返回码。
+        self.verify_state_after_write = bool(self.agent_cfg.get("verify_state_after_write", True))
 
     def _label_names(self, project: dict) -> dict[str, str]:
         """项目标签 id → name 映射（缓存，避免每条工单都拉一次）。"""
@@ -795,6 +803,20 @@ class Worker:
                     self.plane.add_comment(**payload)
                 elif name == "patch_issue":
                     self.plane.patch_issue(**payload)
+                    # OPT-2：不采信 API 200，回读 Plane 真实状态与目标比对。
+                    # 状态不符 → 抛 StateMismatch 走外层 mark_failed，下轮重试；
+                    # 回读异常（网络问题）→ 同样走外层失败路径，不改状态机。
+                    if self.verify_state_after_write:
+                        target_state = (payload.get("body") or {}).get("state")
+                        if target_state:
+                            fresh = self.plane.issue(
+                                payload["project_id"], payload["issue_id"]
+                            )
+                            actual = (fresh or {}).get("state")
+                            if actual != target_state:
+                                raise StateMismatch(
+                                    f"目标 {str(target_state)[:8]}，实际 {str(actual)[:8]}"
+                                )
                 else:
                     raise ValueError(f"未知 outbox 操作: {name}")
                 self.store.mark_sent(op["id"])

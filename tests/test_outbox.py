@@ -30,12 +30,23 @@ class FakePlane:
         self.patched: list[dict] = []
         self.fail_add_comment = False
         self.fail_comments_scan = False
+        self.issue_state = "st-backlog"
+        self.verify_issue = True  # OPT-2：patch 后回读是否反映新状态
 
     def add_comment(self, project_id, issue_id, html, parent=None):
         if self.fail_add_comment:
             raise PlaneError("HTTP 503 服务不可用", status=503)
         self.comments_added.append(html)
         return "c-1"
+
+    def patch_issue(self, project_id, issue_id, body):
+        self.patched.append(body)
+        if self.verify_issue and "state" in body:
+            self.issue_state = body["state"]  # 模拟 Plane 真的改了状态
+        return {}
+
+    def issue(self, project_id, issue_id):
+        return {"state": self.issue_state, "id": issue_id}
 
     def comments(self, project_id, issue_id):
         if self.fail_comments_scan:
@@ -44,10 +55,6 @@ class FakePlane:
             {"id": f"c-{i}", "comment_html": h}
             for i, h in enumerate(self.comments_added, 1)
         ]
-
-    def patch_issue(self, project_id, issue_id, body):
-        self.patched.append(body)
-        return {}
 
 
 def make_worker(store: StateStore, plane: FakePlane) -> Worker:
@@ -172,6 +179,66 @@ class TestOutboxIdempotency(unittest.TestCase):
         counts = store.outbox_counts()
         self.assertEqual(counts.get("dead"), 1)
         self.assertEqual(len(plane.comments_added), 0)
+
+
+class TestStateVerification(unittest.TestCase):
+    """OPT-2：写入后回读 Plane 真实状态，不采信 API 200。"""
+
+    def _enqueue_patch(self, store):
+        store.enqueue(
+            "i-1", "patch_issue",
+            {"project_id": "p", "issue_id": "i-1", "body": {"state": "st-review"}},
+            "i-1:patch_issue:review",
+        )
+
+    def test_readback_match_marks_sent(self):
+        store = new_store()
+        plane = FakePlane()
+        self._enqueue_patch(store)
+        make_worker(store, plane).flush_outbox()
+        self.assertEqual(store.outbox_counts().get("sent"), 1)
+
+    def test_readback_mismatch_does_not_mark_sent(self):
+        """Plane 返回 200 但回读状态没变 → 不能标 sent，交回下轮重试。"""
+        store = new_store()
+        plane = FakePlane()
+        plane.verify_issue = False  # 模拟 API 说成功、实际状态没变
+        self._enqueue_patch(store)
+        make_worker(store, plane).flush_outbox()
+        counts = store.outbox_counts()
+        self.assertNotIn("sent", counts)  # 没有 sent（返回 None 表示 0）
+        self.assertIsNone(counts.get("dead"))
+        # 下一轮恢复后能成功补发
+        plane.verify_issue = True
+        make_worker(store, plane).flush_outbox()
+        self.assertEqual(store.outbox_counts().get("sent"), 1)
+
+    def test_readback_error_goes_through_fail_path(self):
+        """回读抛网络异常 → 走既有失败路径，不抛出未捕获异常。"""
+        store = new_store()
+        plane = FakePlane()
+        plane.verify_issue = False
+        # 让 issue() 抛异常
+        plane.issue = lambda *a, **k: (_ for _ in ()).throw(PlaneError("HTTP 503"))
+        self._enqueue_patch(store)
+        worker = make_worker(store, plane)
+        worker.flush_outbox()  # 不应抛出
+        self.assertNotIn("sent", store.outbox_counts())
+
+    def test_switch_off_skips_readback(self):
+        """verify_state_after_write=false 时退回旧行为（只信返回码）。"""
+        store = new_store()
+        plane = FakePlane()
+        plane.verify_issue = False
+        self._enqueue_patch(store)
+        worker = make_worker(store, plane)
+        worker.verify_state_after_write = False
+        worker.flush_outbox()
+        self.assertEqual(store.outbox_counts().get("sent"), 1)
+
+    def test_switch_defaults_to_true(self):
+        worker = make_worker(new_store(), FakePlane())
+        self.assertTrue(worker.verify_state_after_write)
 
 
 class TestErrorKind(unittest.TestCase):

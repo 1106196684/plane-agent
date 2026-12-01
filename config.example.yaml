@@ -36,6 +36,11 @@ agent:
   triage_min_confidence: 0.6        # 低于此置信度不写字段
   triage_duplicate_mode: "fuzzy"    # fuzzy=difflib 查重；embedding 暂未实现，填其它值则用模型的 duplicate_of
 
+  # ---- 状态回查：写入后回读 Plane 确认状态真的变了，不采信 API 200 ----
+  # true  = 回读比对目标 state id，不符则下轮重试（推荐）
+  # false = 退回旧行为：只信 API 返回码，供对照
+  verify_state_after_write: true
+
   # ---- 心跳：长任务期间每 N 秒更新一次进度评论（原地编辑，不刷屏）----
   heartbeat_seconds: 60
 

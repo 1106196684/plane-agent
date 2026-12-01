@@ -1,5 +1,15 @@
 # 变更说明
 
+## v0.5.1-alpha · 2026-12-01
+
+第三轮改造 OPT-2：运行时状态回查——不采信 API 200，回读 Plane 确认状态真的变了。
+
+- `flush_outbox` 的 `patch_issue` 分支：patch 成功后回读 `plane.issue()`，与目标 state id 比对。一致→`mark_sent`；不符→抛 `StateMismatch` 走外层 `mark_failed`，下轮重试；回读网络异常→同走既有失败路径，不改状态机。
+- 与 P2-1 去重共存：add_comment 分支的指纹扫描逻辑不变。
+- 开关 `agent.verify_state_after_write` 默认 true；设 false 退回旧行为（只信返回码），供对照。`_outbox_error` 认识 `StateMismatch`，输出"状态写入未生效"可读文案（不贴堆栈）。
+- 测试桩修正：FakePlane/EvalPlane 的 `patch_issue` 现在真的更新内部 state（之前只记录不更新，导致回查误判）。新增 5 项回查单测（匹配/不符/异常/开关/默认值）。
+- 全套 58 项通过，评测集 10/10。config.example.yaml 同步补键。
+
 ## v0.5.0-alpha · 2026-12-01
 
 第三轮改造 OPT-1：格式清零（prompt hygiene）。

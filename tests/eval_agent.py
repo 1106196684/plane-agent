@@ -58,6 +58,9 @@ class EvalPlane:
 
     def patch_issue(self, project_id, issue_id, body):
         self.patches.append(body)
+        # OPT-2：模拟 Plane 真的改了状态，供状态回查比对。
+        if "state" in body:
+            self.issue_data["state"] = body["state"]
         return {}
 
     def issue(self, project_id, issue_id):
