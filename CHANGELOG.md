@@ -7,6 +7,8 @@
 - **开工基线（以代码为准）**：HEAD `e6102cc`（清单锚点未给 hash，按「以代码为准」核对），工作区干净，`origin/main` 与本地一致；compileall OK、**132 项** unittest、**12/12** 评测。清单给的源码行号与当前实现有偏移（如过短守卫在 `worker.py:617`、修正轮在 `:642`），实现以磁盘实际结构为准。
 - **FIX-G18-1｜Prompt 增加「显式不限制」规则**：`prompts/default.md` 与 `llm.py::DEFAULT_SYSTEM` 同步新增规则 6/7/8——识别「不限制格式/格式不限/不限制风格/风格不限/就行/自行决定/你定」等授权后不得再索要格式、结构、样式细节；「待确认」只能作正文后附注、正文为空即未交付；仅格式未细化不构成阻断性缺信息，应按合理假设直接产出。两处保持严格逐行一致（含空行），FIX-2 与 hygiene 的对齐测试不回归。注释块「设计要点」同步补一条，说明与 `forbidden_clarification` 判定的配套关系。新增 `tests/test_default_prompt_sync.py` 3 项（两处语义片段齐全 / 严格逐行一致 / 规则 1~8 编号连续）。
 - **FIX-G18-1 验证**：compileall OK、**135 项** unittest + **12/12** 评测通过。
+- **FIX-G18-2｜Verifier 新增弃答 finding**：`core/verifier.py` 的 `ALLOWED_CODES` 新增 `forbidden_clarification`；新增 `_NO_FORMAT_LIMIT_RE`（覆盖清单给的 9 种授权措辞）与 `_is_pure_abstention()`（去掉「待确认」开头行后正文 <20 字，或剔掉含澄清请求句式的行后剩余实质内容 <20 字，因此「完整正文 + 非空待确认附注」不误判）。**仅当工单描述命中授权且产出命中纯弃答时才追加**该 finding，普通缺信息工单仍只按 `too_short` 处理。新增公开 `issue_allows_free_format(issue)` 供 worker 的移交文案分支复用同一正则，避免两处判定漂移。`findings_to_feedback()` 对该 code 追加一条定向「直接写出完整成品正文、禁止再索要格式」指令，防止修正轮只在弃答文本上改措辞。新增 `tests/test_verifier_clarification.py` 8 项（code 注册 / 措辞覆盖 / GROWTH-18 原始产出触发 / 无授权不触发 / 完整正文附注不触发 / 通篇澄清句触发 / feedback 定向指令 / 无关 finding 不追加）。
+- **FIX-G18-2 验证**：compileall OK、**143 项** unittest + **12/12** 评测通过（既有 12 条评测无回归）。
 
 ## v0.6.1 · 2026-12-01 · 历史脱敏（git 历史重写）
 
