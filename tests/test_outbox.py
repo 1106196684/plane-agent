@@ -14,7 +14,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from plane_agent.adapter.plane import PlaneClient, PlaneError  # noqa: E402
 from plane_agent.core.state import StateStore  # noqa: E402
-from plane_agent.core.worker import Worker, error_kind_of  # noqa: E402
+from plane_agent.core.worker import Worker, conclusion_marker, error_kind_of  # noqa: E402
 from plane_agent.core.worker import SkipIssue  # noqa: E402
 
 
@@ -29,12 +29,21 @@ class FakePlane:
         self.comments_added: list[str] = []
         self.patched: list[dict] = []
         self.fail_add_comment = False
+        self.fail_comments_scan = False
 
     def add_comment(self, project_id, issue_id, html, parent=None):
         if self.fail_add_comment:
             raise PlaneError("HTTP 503 服务不可用", status=503)
         self.comments_added.append(html)
         return "c-1"
+
+    def comments(self, project_id, issue_id):
+        if self.fail_comments_scan:
+            raise PlaneError("HTTP 503 服务不可用", status=503)
+        return [
+            {"id": f"c-{i}", "comment_html": h}
+            for i, h in enumerate(self.comments_added, 1)
+        ]
 
     def patch_issue(self, project_id, issue_id, body):
         self.patched.append(body)
@@ -102,6 +111,55 @@ class TestOutboxIdempotency(unittest.TestCase):
         # 再次 flush 不重复发送
         worker.flush_outbox()
         self.assertEqual(len(plane.comments_added), 1)
+
+    def test_send_then_crash_window_dedupes(self):
+        """P2-1：Plane 已收到结论评论、本地 mark_sent 前崩溃 → 重启 flush 不重复发。"""
+        store = new_store()
+        plane = FakePlane()
+        fp = "abc123deadbeef00"
+        tagged = conclusion_marker(fp) + "<p>结论</p>"
+        # 崩溃前：Plane 已收到这条评论，但本地 outbox 仍是 pending
+        plane.comments_added.append(tagged)
+        store.enqueue(
+            "i-1", "add_comment",
+            {"project_id": "p", "issue_id": "i-1", "html": tagged},
+            f"i-1:add_comment:{fp}",
+        )
+        self.assertEqual(len(plane.comments_added), 1)
+        worker = make_worker(store, plane)
+        worker.flush_outbox()
+        # 不重复发送，但本地标记为已送达
+        self.assertEqual(len(plane.comments_added), 1)
+        self.assertEqual(store.outbox_counts().get("sent"), 1)
+
+    def test_different_fingerprint_comment_not_skipped(self):
+        """不同指纹的评论不能被误判为已送达（避免误吞别的结论）。"""
+        store = new_store()
+        plane = FakePlane()
+        plane.comments_added.append(conclusion_marker("otherfp") + "<p>别人的结论</p>")
+        tagged = conclusion_marker("minefp") + "<p>我的结论</p>"
+        store.enqueue(
+            "i-1", "add_comment",
+            {"project_id": "p", "issue_id": "i-1", "html": tagged},
+            "i-1:add_comment:minefp",
+        )
+        make_worker(store, plane).flush_outbox()
+        self.assertEqual(len(plane.comments_added), 2)  # 新评论照常发出
+
+    def test_scan_failure_fails_open_to_send(self):
+        """去重扫描失败时照常发送，避免漏发结论评论。"""
+        store = new_store()
+        plane = FakePlane()
+        plane.fail_comments_scan = True
+        tagged = conclusion_marker("fp") + "<p>结论</p>"
+        store.enqueue(
+            "i-1", "add_comment",
+            {"project_id": "p", "issue_id": "i-1", "html": tagged},
+            "i-1:add_comment:fp",
+        )
+        make_worker(store, plane).flush_outbox()
+        self.assertEqual(len(plane.comments_added), 1)
+        self.assertEqual(store.outbox_counts().get("sent"), 1)
 
     def test_fail_twice_marks_dead(self):
         store = new_store()

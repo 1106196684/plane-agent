@@ -300,6 +300,26 @@ def conclusion_html(headline: str, body: str, next_step: str) -> str:
     return "".join(parts)
 
 
+# P2-1：结论评论的隐藏指纹标记。Plane 的 add_comment 是新建而非覆盖，"发送成功、
+# mark_sent 前崩溃"窗口会重复发一条。flush 前扫描已有评论，命中同指纹即视为已送达。
+# 用户不可见（HTML 注释，comment_plain 剥掉），但 API 原始 comment_html 里保留。
+_CONCLUSION_MARKER_PREFIX = "<!--plane-agent-conclusion:"
+_CONCLUSION_MARKER_SUFFIX = "-->"
+
+
+def conclusion_marker(fingerprint: str) -> str:
+    """生成结论评论的隐藏标记；指纹来自不含标记的正文 hash，避免循环依赖。"""
+    return f"{_CONCLUSION_MARKER_PREFIX}{fingerprint}{_CONCLUSION_MARKER_SUFFIX}"
+
+
+def conclusion_fingerprint(html: str) -> str | None:
+    """从评论 HTML 提取结论指纹；非本 agent 结论评论返回 None。"""
+    if not html.startswith(_CONCLUSION_MARKER_PREFIX):
+        return None
+    end = html.find(_CONCLUSION_MARKER_SUFFIX, len(_CONCLUSION_MARKER_PREFIX))
+    return html[len(_CONCLUSION_MARKER_PREFIX):end] if end >= 0 else None
+
+
 class Worker:
     def __init__(self, cfg: dict, plane: PlaneClient, store: StateStore) -> None:
         self.cfg = cfg
@@ -465,11 +485,13 @@ class Worker:
             f"如需返工：改工单描述或把状态改回 {self.ready_state}，我会自动重跑一次。",
         )
         fingerprint = hashlib.sha256(conclusion.encode("utf-8")).hexdigest()[:16]
+        # P2-1：正文前置隐藏指纹标记，flush 靠它识别"Plane 已收到但本地未标记"的评论。
+        tagged = conclusion_marker(fingerprint) + conclusion
         ops: list[tuple[str, str, dict, str]] = [
             (
                 issue["id"],
                 "add_comment",
-                {"project_id": project["id"], "issue_id": issue["id"], "html": conclusion},
+                {"project_id": project["id"], "issue_id": issue["id"], "html": tagged},
                 f"{issue['id']}:add_comment:{fingerprint}",
             )
         ]
@@ -749,6 +771,27 @@ class Worker:
             payload = op["payload"]
             try:
                 if name == "add_comment":
+                    # P2-1：Plane 已收到但本地 mark_sent 前崩溃时，重发会多一条结论评论。
+                    # 发之前扫一眼已有评论，同指纹已存在就直接标记完成、跳过重发。
+                    # 扫描失败只告警、照常发送（fail-open：漏发比重复严重）。
+                    fp = conclusion_fingerprint(payload.get("html", ""))
+                    if fp:
+                        try:
+                            existing = self.plane.comments(
+                                payload["project_id"], payload["issue_id"]
+                            )
+                            marker = conclusion_marker(fp)
+                            if any(
+                                marker in (c.get("comment_html") or "") for c in existing
+                            ):
+                                self.store.mark_sent(op["id"])
+                                sent += 1
+                                log.info(
+                                    "outbox 结论评论已存在于 Plane，去重跳过 (%s)", fp
+                                )
+                                continue
+                        except Exception as exc:  # noqa: BLE001
+                            log.warning("outbox 去重扫描失败，照常发送: %s", exc)
                     self.plane.add_comment(**payload)
                 elif name == "patch_issue":
                     self.plane.patch_issue(**payload)
