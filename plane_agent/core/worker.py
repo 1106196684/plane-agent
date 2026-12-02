@@ -327,6 +327,32 @@ def conclusion_html(headline: str, body: str, next_step: str) -> str:
     return "".join(parts)
 
 
+# FIX-G18-4：工单已显式授权"格式/风格由你决定"时，弃答移交文案不得反向索要
+# 格式细节——那会让用户误以为要补回本来已经授权 agent 自行决定的内容。
+_FREE_FORMAT_HANDOFF_BODY = (
+    "待核实：本次产出仍是澄清/弃答，未交付正文。\n"
+    "工单已声明格式/风格不限；请补充素材范围、事实依据或验收口径，而不是格式细节。"
+)
+_FREE_FORMAT_HANDOFF_NEXT = "工单已退回 Backlog。改完会自动再试。"
+_DEFAULT_SHORT_NEXT = (
+    "工单已退回 Backlog。请把要什么产物、什么格式、可参考的素材写进描述，改完会自动再试。"
+)
+_DEFAULT_VERIFY_NEXT = "请把要什么产物、条数与格式写清楚，改完描述会自动重试。"
+
+
+def abstention_copy(issue: dict, default_body: str, default_next: str) -> tuple[str, str]:
+    """FIX-G18-4：按工单是否显式授权自由格式，选择移交文案的 (body, next_step)。
+
+    判定复用 verifier 的 issue_allows_free_format，保证与弃答 finding 同一正则，
+    不出现"verifier 判成弃答、文案却仍索要格式"的口径分裂。
+    """
+    from .verifier import issue_allows_free_format
+
+    if issue_allows_free_format(issue):
+        return _FREE_FORMAT_HANDOFF_BODY, _FREE_FORMAT_HANDOFF_NEXT
+    return default_body, default_next
+
+
 # P2-1：结论评论的隐藏指纹标记。Plane 的 add_comment 是新建而非覆盖，"发送成功、
 # mark_sent 前崩溃"窗口会重复发一条。flush 前扫描已有评论，命中同指纹即视为已送达。
 # 用户不可见（HTML 注释，comment_plain 剥掉），但 API 原始 comment_html 里保留。
@@ -614,6 +640,36 @@ class Worker:
 
         progress.step(1, "done")
 
+        # FIX-G18-3：显式授权"格式/风格由你决定"的工单若被模型弃答，
+        # 先给一次 verifier-grounded 定向修正机会，否则下面的 result_problem
+        # 会把纯弃答判成 too_short 直接早停，修正轮永远没机会介入（GROWTH-18 根因）。
+        # 其他 finding 不在此提前处理；修正成功后仍会重新执行 result_problem 守卫。
+        from .verifier import verify_output as _verify_output
+
+        pre_findings = _verify_output(issue, output)
+        if any(f.code == "forbidden_clarification" for f in pre_findings):
+            log.info("检测到显式授权下的弃答，先做一次定向修正：%s", seq)
+            output, reflection_ok = self._reflection_loop(
+                issue, output, ctx, run_id, prompt_ver
+            )
+            if not reflection_ok:
+                # FIX-G18-3/4：修正后仍是弃答 → 走专用移交，不进入常规 too_short 文案。
+                # 能进到这里的工单必然已命中"显式不限制"授权，因此文案不索要格式细节。
+                log.warning("定向修正后仍是弃答，走弃答移交路径（不标完成）")
+                progress.step(1, "fail")
+                self.plane.add_comment(
+                    project["id"],
+                    issue["id"],
+                    conclusion_html(
+                        "需要你确认几点",
+                        _FREE_FORMAT_HANDOFF_BODY,
+                        _FREE_FORMAT_HANDOFF_NEXT,
+                    ),
+                )
+                if backlog:
+                    self.plane.patch_issue(project["id"], issue["id"], {"state": backlog["id"]})
+                raise SkipIssue("abstention_under_free_format", output[:200])
+
         quality = result_problem(output)
         if quality:
             body_text = "\n".join(
@@ -622,16 +678,18 @@ class Worker:
             body_chars = len(re.sub(r"\s", "", body_text))
             log.warning("产出过短（%d 字），不标完成", body_chars)
             # TRUST-2：弃答渲染成移交，展示实际字数与门槛；不写失败/故障字样。
+            # FIX-G18-4：工单已授权自由格式时，不再反向索要格式细节。
             # REQ-5：过短也只发一条评论（不再发「产出」+「不合格」两条）。
+            handoff_body, handoff_next = abstention_copy(
+                issue,
+                f"待核实：产出正文 {body_chars} 字，低于 20 字门槛（太短）。"
+                f"\n\n原产出：\n{output}",
+                _DEFAULT_SHORT_NEXT,
+            )
             self.plane.add_comment(
                 project["id"],
                 issue["id"],
-                conclusion_html(
-                    "需要你确认几点",
-                    f"待核实：产出正文 {body_chars} 字，低于 20 字门槛（太短）。"
-                    f"\n\n原产出：\n{output}",
-                    "工单已退回 Backlog。请把要什么产物、什么格式、可参考的素材写进描述，改完会自动再试。",
-                ),
+                conclusion_html("需要你确认几点", handoff_body, handoff_next),
             )
             if backlog:
                 self.plane.patch_issue(project["id"], issue["id"], {"state": backlog["id"]})
@@ -647,13 +705,15 @@ class Worker:
             from .verifier import findings_to_handoff, verify_output
 
             handoff = findings_to_handoff(verify_output(issue, output))
+            # FIX-G18-4：工单已授权自由格式时，移交文案不反向索要格式细节。
+            _, handoff_next = abstention_copy(issue, handoff, _DEFAULT_VERIFY_NEXT)
             self.plane.add_comment(
                 project["id"],
                 issue["id"],
                 conclusion_html(
                     "需要你确认几点",
                     handoff,
-                    "请把要什么产物、条数与格式写清楚，改完描述会自动重试。",
+                    handoff_next,
                 ),
             )
             if backlog:
