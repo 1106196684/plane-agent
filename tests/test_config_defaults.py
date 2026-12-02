@@ -1,0 +1,69 @@
+"""MEM-8：config.py 默认值与 config.example.yaml 键一致性。"""
+
+from __future__ import annotations
+
+import unittest
+from pathlib import Path
+
+from plane_agent.core.config import _default_cfg
+
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class TestConfigDefaults(unittest.TestCase):
+    def test_resource_keys_present(self):
+        cfg = _default_cfg()
+        self.assertEqual(cfg["resources"], {
+            "enabled": True,
+            "gpu_index": 0,
+            "nvidia_smi_bin": "",
+            "nvidia_smi_timeout_seconds": 5,
+        })
+
+    def test_gate_defaults(self):
+        gate = _default_cfg()["agent"]["resource_gate"]
+        self.assertEqual(gate, {
+            "enabled": True,
+            "min_free_ram_mb": 4096,
+            "min_free_vram_mb": 2048,
+            "require_free_seconds": 60,
+            "cooldown_seconds": 120,
+            "log_every_check": False,
+        })
+
+    def test_local_model_defaults(self):
+        lm = _default_cfg()["local_model"]
+        self.assertEqual(lm["ttl_seconds"], 900)
+        self.assertFalse(lm["unload_others_before_load"])
+        self.assertEqual(lm["extra_agent_models"], [])
+        self.assertEqual(lm["idle_unload"], {
+            "enabled": True,
+            "idle_seconds": 300,
+            "unload_on_busy": True,
+        })
+
+    def test_example_yaml_has_all_keys(self):
+        text = (ROOT / "config.example.yaml").read_text(encoding="utf-8")
+        for token in (
+            "resource_gate:", "min_free_ram_mb: 4096", "min_free_vram_mb: 2048",
+            "require_free_seconds: 60", "cooldown_seconds: 120", "log_every_check: false",
+            "unload_others_before_load: false", "extra_agent_models: []", "idle_unload:",
+            "idle_seconds: 300", "unload_on_busy: true", "ttl_seconds: 900",
+            "resources:", "gpu_index: 0", "nvidia_smi_bin:", "nvidia_smi_timeout_seconds: 5",
+        ):
+            self.assertIn(token, text, f"config.example.yaml 缺键: {token}")
+
+    def test_real_config_not_tracked(self):
+        # 仅做静态检查：仓库跟踪清单不得包含真实配置文件。
+        import subprocess
+        tracked = subprocess.run(
+            ["git", "-C", str(ROOT), "ls-files"],
+            capture_output=True, text=True, check=True,
+        ).stdout.splitlines()
+        self.assertNotIn("config.json", tracked)
+        self.assertFalse(any(p.startswith("state/") for p in tracked))
+
+
+if __name__ == "__main__":
+    unittest.main()

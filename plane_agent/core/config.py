@@ -68,6 +68,15 @@ def _default_cfg() -> dict:
             "memory_window": 5,
             "reflection_rounds": 1,
             "reflection_min_findings": 1,
+            # ---- 资源闸门（MEM-1/2）：不足则整轮延后，不领取工单、不加载模型 ----
+            "resource_gate": {
+                "enabled": True,
+                "min_free_ram_mb": 4096,
+                "min_free_vram_mb": 2048,
+                "require_free_seconds": 60,
+                "cooldown_seconds": 120,
+                "log_every_check": False,
+            },
         },
         "executor": "llm",
         "llm": {
@@ -82,8 +91,21 @@ def _default_cfg() -> dict:
             "lms_bin": "",
             "context_length": 8192,
             "parallel": 1,
-            "ttl_seconds": 28800,
+            "ttl_seconds": 900,
             "gpu": "max",
+            "unload_others_before_load": False,
+            "extra_agent_models": [],
+            "idle_unload": {
+                "enabled": True,
+                "idle_seconds": 300,
+                "unload_on_busy": True,
+            },
+        },
+        "resources": {
+            "enabled": True,
+            "gpu_index": 0,
+            "nvidia_smi_bin": "",
+            "nvidia_smi_timeout_seconds": 5,
         },
         "command": "",
         # 联网搜索后端（key 走环境变量 TAVILY_API_KEY，不落盘）

@@ -57,6 +57,15 @@ agent:
   # ---- 心跳：长任务期间每 N 秒更新一次进度评论（原地编辑，不刷屏）----
   heartbeat_seconds: 60
 
+  # ---- 资源闸门（MEM-1/2）：资源不足时整轮延后，不改状态、不评论、不加载模型 ----
+  resource_gate:
+    enabled: true             # false = 关闭闸门，退回旧的"有活就干"行为
+    min_free_ram_mb: 4096     # 保留 4GB 系统内存给桌面/浏览器/游戏
+    min_free_vram_mb: 2048    # 8GB 显卡留 2GB 余量；高显存游戏会触发延后
+    require_free_seconds: 60  # 资源达标后需持续这么久才放行，防抖动
+    cooldown_seconds: 120     # 同一段阻塞期最多每 2 分钟写一条 defer 事件
+    log_every_check: false    # true = 每轮都写 defer 事件（排障用，会刷屏）
+
 # ---- 执行器（llm | command | demo）----
 executor: "llm"
 
@@ -75,8 +84,24 @@ local_model:
   lms_bin: ""            # 留空自动探测 %USERPROFILE%/.lmstudio/bin/lms.exe
   context_length: 8192
   parallel: 1
-  ttl_seconds: 28800     # 用完多久自动从显存弹出
+  ttl_seconds: 900       # LM Studio 侧 inactive TTL 兜底；worker 主动卸载看 idle_unload
   gpu: "max"
+  # 加载目标模型前是否卸载全部已加载模型。默认 false = 只卸载 agent 自己加载的，
+  # 用户手动加载的其他模型不受影响；true = 旧的全量卸载语义（8GB 单模型保底）。
+  unload_others_before_load: false
+  extra_agent_models: [] # 除 llm.default_model / agent.triage_model / routes[].model 外，
+                         # 需要纳入 agent-owned 定向卸载范围的模型 ID（可选）
+  idle_unload:
+    enabled: true
+    idle_seconds: 300    # 5 分钟无 LLM 调用即卸载 agent 模型
+    unload_on_busy: true # 资源闸门拒绝时主动释放 agent 模型，给游戏/高内存任务让路
+
+# ---- 资源采样（MEM-1）：闸门判定用的 RAM/VRAM 数据来源 ----
+resources:
+  enabled: true
+  gpu_index: 0
+  nvidia_smi_bin: ""     # 留空用 PATH 里的 nvidia-smi；也可写绝对路径
+  nvidia_smi_timeout_seconds: 5
 
 # ---- command 执行器（高危，默认关闭）----
 # 只有 executor: command 时才会用到。三条硬约束：
