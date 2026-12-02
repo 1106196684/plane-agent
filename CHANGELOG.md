@@ -1,5 +1,13 @@
 # 变更说明
 
+## v0.6.6-alpha · 2026-12-02 · CI 接入与分层验收（CI-1~3）
+
+- **CI-1 `scripts/check_all.py`**：本地一键自检，7 步固定顺序（AST / 全量单测 / 评测集 / prompt 卫生 / diff-check / 凭据扫描 / 可选锚点）。失败不中断、跑完统一 `FAILED` 列表返回 1；原始输出仅失败步骤回显。`--anchors-file` 支持中英文锚点与 `re:` 前缀，缺失返回 1；`--only <step>` 可重复供 CI 复用，与锚点文件互斥返回 2。凭据扫描按需求四条正则 + 占位符/空串/形参名豁免（本地 dummy key 不误报），命中片段只显示前 8 字符。全部标准库，不读 `config.json`。
+- **CI-2 `.github/workflows/ci.yml`**：push / PR 到 main + 手动触发，ubuntu-latest + Python 3.11，`permissions: contents: read`。只跑离线子集（AST / 单测 / 评测 / check_prompt / 凭据扫描），无密钥、无真实模型调用、无 `config.json`/`state` 读写、无 diff-check 与锚点核对。README 顶部加 CI 徽章。
+- **CI-3 `docs/验收分层规则.md`**：L1 快验 / L2 深验定义、L1 白名单 5 条、判定权与兜底，措辞与需求一致。
+- **配套修复**：新增 `tests/__init__.py`，使需求指定的 `unittest discover -s tests -p "test_*.py" -t .` 可运行（原 tests 非包，带 `-t .` 报 "Start directory is not importable"）；新增 `tests/test_check_all.py` 13 项覆盖扫描豁免、锚点核对与参数契约。
+- **验证**：7 步全绿（246 项单测 / 16/16 评测）；注入语法错误验证 AST 报红并继续跑完后续步骤；中文锚点核对通过、锚点缺失退出码 1、参数互斥退出码 2；凭据扫描 66 文件零命中；`pyproject.toml` 未改（零依赖），`config.json`/`state/` 未入库。CI Actions 实机触发待 push 后观察。
+
 ## v0.6.5-alpha · 2026-12-02 · MEM 验收遗留项收尾：model_load 事件与 resources.enabled 清理
 
 MEM-1~8 验收意见（只读核对）判定主体通过、11/12 验收标准满足、无阻断项。本轮只处理其中两项非阻断建议，不改闸门判定、卸载语义与 FIX-G18 / G21 行为。

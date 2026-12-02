@@ -1,5 +1,7 @@
 # plane-agent
 
+![CI](https://github.com/1106196684/plane-agent/actions/workflows/ci.yml/badge.svg)
+
 **给自托管 Plane 装一个 AI 成员：你把活派给它，它自己领单、干完写回工单，还在评论区跟你汇报进度。模型和工单数据都在你自己机器上，不出内网。**
 
 它不是一个聊天机器人，也不是一个网页插件——它是一段跑在你本机的小程序，每隔一会儿去 Plane 上看一眼"有没有派给我的活"，有就接过来做。

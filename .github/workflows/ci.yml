@@ -1,0 +1,40 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# 只跑离线子集：本地零依赖、离线 fixture，不需要 LM Studio / Plane / Tavily。
+# 凭据扫描脚本自带占位符豁免（config.example.yaml 的本地 dummy key 不误报）。
+jobs:
+  offline:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: AST 语法解析
+        run: python scripts/check_all.py --only ast
+
+      - name: 全量单测
+        run: python -m unittest discover -s tests -p "test_*.py" -t .
+
+      - name: 评测集
+        run: python -m tests.eval_agent
+
+      - name: Prompt 检查
+        run: python scripts/check_prompt.py
+
+      - name: 凭据扫描
+        run: python scripts/check_all.py --only secret
