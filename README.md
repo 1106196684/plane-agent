@@ -31,7 +31,7 @@
 你在 Plane 里给 AI 建成员账号，把工单指派给它，**再把状态拖到 `Ready for AI`**（人工闸门，防止随手记的灵感被误执行）。它会：
 
 1. **认领**：看到状态为 `Ready for AI` 的工单，改成 `AI Developing`，立刻发一条"已收到任务"的进度评论
-2. **看标签选模型**：工单打了"调研"标签就用通用模型（能联网查证），打了"代码"标签就用代码模型
+2. **看标签选模型**：工单打了"调研"标签就用通用模型（能联网查证），打了"代码"标签就用代码模型；没打标签但描述含"今天/最新/股价"这类时效词，也会自动按调研处理（开联网 + 切通用模型）
 3. **干活**：把你写的需求交给本地模型，产出结果；长任务每 60 秒原地更新进度评论，让你知道它还活着
 4. **汇报**：一条**结论评论**收尾（结论 + 正文 + 下一步），过程全走那条原地刷新的进度评论，不刷屏
 5. **交单**：状态改成 `Human Review` 停住——**不自动标 Done**，你验收后自己标；还可以在评论区追问，它会引用回复
@@ -102,7 +102,9 @@ plane-agent watch
 
 > Windows 提示：如果 `python` 指向的是 Windows Store 占位符（执行报 "Python was not found"），用你实际安装的 Python 解释器绝对路径，或仓库里的 `run_once.bat` / `start_agent.bat` 入口。
 
-想用它联网查资料？在调研类路由上开 `enable_tools`，并把 Tavily 的 key 放进环境变量 `TAVILY_API_KEY`（免费 1000 次/月，不用绑卡）。没有 key 也能跑，只是调研任务会退回"基于已有知识加工 + 标明待核实"。
+想用它联网查资料？给工单打"调研"标签，或者什么都不打、直接在描述里写"今天/最新"这类时效词——现在会自动联网并切到 qwen3-8b。方法是把 Tavily 的 key 放进环境变量 `TAVILY_API_KEY`（免费 1000 次/月，不用绑卡）。没有 key 也能跑：会老老实实说"现在查不了"并列出该搜的关键词，不会编造来源。
+
+联网路径还会自动在提问里注入**系统当天日期**，工单里写死的过期日期（比如"今天20261201"）不会再把模型带偏。
 
 ---
 
@@ -133,6 +135,15 @@ plane-agent watch
 ---
 
 # 以下是技术细节（开发者/排错用，日常使用不用读）
+
+## 自检与 CI
+
+- **本地一键自检**：`python scripts/check_all.py` —— 依次跑 AST 语法、全量单测、评测集、prompt 卫生、diff-check、凭据扫描，失败不中断、最后统一汇总。零第三方依赖。
+  - 只跑某几步：`python scripts/check_all.py --only ast --only secret`
+  - 验收时核对锚点：`python scripts/check_all.py --anchors-file anchors.txt`（每行 `相对路径|锚点字符串`，支持中文和 `re:` 正则前缀）
+  - 只改 prompt 时用 `python scripts/check_prompt.py` 快速自检。
+- **云端门禁**：push 到 `main` 会自动触发 GitHub Actions（顶部徽章即其状态），在干净虚拟机上跑离线测试子集；不连 LM Studio / Plane / Tavily。
+- **验收分层**：小改动走 L1 快验（脚本 + CI 全绿即可），关键改动走 L2 深验，规则见 [`docs/验收分层规则.md`](docs/验收分层规则.md)。
 
 ## 架构
 
@@ -166,6 +177,11 @@ plane_agent/
 | `local_model.parallel` | 必须设为 `1`。LM Studio 默认 parallel=4 会让 KV cache ×4 溢出显存，速度掉 4 倍 |
 | `routes` | 标签 → 模型 + prompt 模板的路由规则，顺序匹配第一条 |
 | `agent.lease_timeout_minutes` | 自愈租约超时（默认 30 分钟）。工单停在「处理中」超过此值没回填，就判定 worker 崩溃并自动退回 Todo 重跑。要大于单条工单最长执行时间 |
+| `agent.research_fallback_patterns` | 无标签工单的时效信号词表（默认含"今天/最新/股价"等），命中即自动开联网 + research 模板。设为空列表 `[]` 可关闭兜底 |
+| `agent.research_fallback_model` | 兜底命中时切入的模型，默认 `qwen/qwen3-8b`（调研已验证能真实调用工具）。空串 / 不设则维持默认模型，可一键回退 |
+| `agent.repeat_comment_window` | 跨 run 重复结论评论抑制窗口，默认 3；设 0 关闭抑制 |
+| `agent.resource_gate.enabled` | 资源闸门总开关。内存/显存不足时整轮延后，不领工单、不加载模型 |
+| `local_model.idle_unload` | 空闲主动卸载：agent 模型闲置超过 `idle_seconds` 且无活跃工单时自动卸载，不碰你手动加载的模型 |
 | `routes[].enable_tools` | 该路由是否允许 agentic 工具调用（联网搜索）。只给调研类路由开 |
 | `TAVILY_API_KEY` | 环境变量，联网搜索的 key（不写进 config/仓库）。Tavily 免费 1000 次/月，无需卡 |
 | `command` | `executor: command` 时执行的命令。推荐 argv 列表写法，见下方安全边界 |
@@ -188,8 +204,11 @@ routes:
 
 ## 模型路由与显存管理
 
-- 工单命中的标签决定用哪个模型和 prompt 模板。未命中任何规则 → 用 `llm.default_model`。
-- **8GB 显存装不下两个 7-8B 模型**。gateway 在加载目标模型前先 `lms unload --all`，保证单模型驻留，避免 OOM/CPU offload。
+- **路由优先级**：显式标签路由 > 无标签时效兜底 > 默认。兜底命中时自动开联网、用 research 模板，并切到 `agent.research_fallback_model`（默认 `qwen/qwen3-8b`，真机验证会真实发出 `web_search` 工具调用）。显式标签始终优先——打了"代码"标签的工单即使含时效词也不会被兜底改写。只有默认路径才用 `llm.default_model`。
+- **8GB 显存装不下两个 7-8B 模型**。gateway 默认只卸载 agent 自己加载过的模型（按 `lms ps` 精确匹配，**不再 `lms unload --all`**），你手动加载的模型不会被误卸。要恢复旧的"全卸"行为可设 `local_model.unload_others_before_load: true`。
+- **资源闸门**：`agent.resource_gate.enabled` 打开后，本机内存/显存不足就整轮延后——不领工单、不加载模型；已排队的 outbox 补发不受影响。`unload_on_busy` 会在忙时顺手卸掉 agent 模型腾地方。
+- **空闲卸载**：`local_model.idle_unload` 打开后，agent 模型闲置超过 `idle_seconds` 且没有活跃工单时自动卸载（模型 TTL 默认 900 秒）。手动触发用 `plane-agent unload`，`--all --yes` 才卸全部。
+- 可观测：`plane-agent doctor` 的 `resources` 块看实时 RAM/VRAM 与闸门判定；`plane-agent trace` 看 `resource_defer` / `model_load` / `model_unload` / `model_load_failed` 四类资源事件。
 - LM Studio 的 `settings.json` 里 `jitModelTTL` 会覆盖 gateway 传的 `--ttl`，以 LM Studio 设置为准。
 - 模型 ID 用 LM Studio `/models` 端点返回的短 id（如 `qwen/qwen3-8b`），不是完整 gguf 文件路径。
 
