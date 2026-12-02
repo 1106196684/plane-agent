@@ -9,6 +9,24 @@
 - **FIX-G18-1 验证**：compileall OK、**135 项** unittest + **12/12** 评测通过。
 - **FIX-G18-2｜Verifier 新增弃答 finding**：`core/verifier.py` 的 `ALLOWED_CODES` 新增 `forbidden_clarification`；新增 `_NO_FORMAT_LIMIT_RE`（覆盖清单给的 9 种授权措辞）与 `_is_pure_abstention()`（去掉「待确认」开头行后正文 <20 字，或剔掉含澄清请求句式的行后剩余实质内容 <20 字，因此「完整正文 + 非空待确认附注」不误判）。**仅当工单描述命中授权且产出命中纯弃答时才追加**该 finding，普通缺信息工单仍只按 `too_short` 处理。新增公开 `issue_allows_free_format(issue)` 供 worker 的移交文案分支复用同一正则，避免两处判定漂移。`findings_to_feedback()` 对该 code 追加一条定向「直接写出完整成品正文、禁止再索要格式」指令，防止修正轮只在弃答文本上改措辞。新增 `tests/test_verifier_clarification.py` 8 项（code 注册 / 措辞覆盖 / GROWTH-18 原始产出触发 / 无授权不触发 / 完整正文附注不触发 / 通篇澄清句触发 / feedback 定向指令 / 无关 finding 不追加）。
 - **FIX-G18-2 验证**：compileall OK、**143 项** unittest + **12/12** 评测通过（既有 12 条评测无回归）。
+- **FIX-G18-3｜弃答先修正再移交**：`worker.py::handle_issue` 在 `result_problem()` 过短守卫**之前**插入 `verify_output(issue, output)` 前置检查；仅当 findings 含 `forbidden_clarification` 时，先调用一次 `_reflection_loop()` 做定向修正。修正成功后 `output` 被替换为修订产出并继续走正常的 `result_problem()` 守卫（不跳过过短检查），再进原有 OPT-6 修正轮与 `Human Review`；修正失败则走专用弃答移交路径，不进常规 too_short 文案、不标完成、退回 Backlog（`SkipIssue("abstention_under_free_format")`）。其他 finding 一律不在此提前处理，`case-003` / `case-008` / `case-009` 的 `too_short` 语义不变。
+- **FIX-G18-4｜移交文案分支化**：新增模块级常量 `_FREE_FORMAT_HANDOFF_BODY` / `_FREE_FORMAT_HANDOFF_NEXT` 与 `abstention_copy(issue, default_body, default_next)`；判定复用 verifier 的 `issue_allows_free_format()`（与弃答 finding 同一正则，避免"判成弃答却仍索要格式"的口径分裂）。工单命中显式授权时，三个弃答/失败出口（前置修正失败、过短、校验失败）统一改为「待核实：本次产出仍是澄清/弃答，未交付正文。工单已声明格式/风格不限；请补充素材范围、事实依据或验收口径，而不是格式细节。」且不再出现「请把要什么产物、什么格式」；未命中授权时保留原有文案与字数/门槛信息。
+- **FIX-G18-5｜新增评测用例**：`eval_cases.json` 增加 `case-013`（弃答被定向修正后交付，期望 `review` / `reflection_called: true`）与 `case-014`（二次仍弃答，期望 `backlog` / 含「未交付正文」/ 不含「请把要什么产物、什么格式」），评测集 12 → **14**。
+- **FIX-G18-5 锚点差异（runner 适配）**：清单只说"新增两条 case"，但 case-013/014 的 `expect` 用了 `reflection_called` 与 `comment_not_contains` 两个 runner 原本不识别的键；若不适配会被静默忽略而**假通过**。故 `eval_agent.py` 增加：`comment_not_contains` 断言、`_reflection_loop` 转发 spy 产生的 `reflection_called` 观测量，并把 `reflection_called` 加入断言键表。既有 12 条 case 的判定逻辑与期望值一字未改，`delivery` / `state` 计算方式不变。
+- **FIX-G18-6｜单元测试**：新增 `tests/test_worker_abstention.py` 7 项（评测集 14 条含 013/014 / 前置 finding 存在 / 修正轮先于早停且进 review / 修正失败退回 backlog / 失败文案不索要格式 / 未授权保留原太短文案 / 授权命中用新文案）；连同 G18-1 的 `test_default_prompt_sync.py` 3 项与 G18-2 的 `test_verifier_clarification.py` 8 项，共新增 18 项。
+- **本轮验收**：`compileall` OK、**150 项** unittest 全过、**14/14** 评测、`scripts/check_prompt.py`（评测 14/14 + 9 项 prompt 测试）通过；凭证与隐私模式扫描零命中；`config.json`、`state/` 全程未 add / commit / push。未新增配置项（本轮无新配置需求），未引入第二模型、云端依赖，状态闸门 / `Human Review` 停点 / 一条 run 一条结论 / 租约自愈 / outbox 幂等主链路语义不变。
+
+### Prompt 变更记录（本轮）
+
+下面只登记本轮改动；`v0.6.0-alpha` 里的既有表是历史快照，按"历史条目不改"保留原样。
+
+| 版本（短 hash） | 模板 | 行为意图 | 评测结果 |
+|---|---|---|---|
+| `c49a6c26` | default | 新增规则 6/7/8 与配套设计要点：显式授权自由格式时不得索要格式细节、待确认仅作附注、仅格式未细化不阻断（替换 `830b6c92`） | 14/14 passed、150 项 unittest、`check_prompt.py` OK |
+
+`code` / `research` 两个模板本轮未改，版本仍为 `07f117df` / `17c68035`。GROWTH-18 类工单走默认路由，`DEFAULT_SYSTEM` 与 `default.md` 严格逐行一致已由 `test_final_fixes` 与 `test_default_prompt_sync` 双重锁定。
+
+> 人工验证清单（未在本会话执行，需真实模型一轮）：把 GROWTH-18 重置为 `Ready for AI`、保持原描述、跑一轮 worker，预期事件日志出现 `verify` / `forbidden_clarification`，修正后产出 ≥4 页 PPT 大纲，状态进 `Human Review`，结论评论不索要格式。
 
 ## v0.6.1 · 2026-12-01 · 历史脱敏（git 历史重写）
 
