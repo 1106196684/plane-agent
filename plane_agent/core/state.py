@@ -366,6 +366,18 @@ class StateStore:
             return list(reversed(rows))  # 最近 N 条也按时间正序展示
         return [dict(zip([c[0] for c in cur.description], r)) for r in cur.fetchall()]
 
+    def events_by_kinds(self, kinds: tuple[str, ...], limit: int = 100) -> list[dict]:
+        """按事件类型取最近记录（这些事件通常无 run_id，不归某次执行）。"""
+        if not kinds:
+            return []
+        marks = ",".join("?" for _ in kinds)
+        cur = self._conn.execute(
+            f"SELECT * FROM events WHERE kind IN ({marks}) ORDER BY id DESC LIMIT ?",
+            (*kinds, limit),
+        )
+        rows = [dict(zip([c[0] for c in cur.description], r)) for r in cur.fetchall()]
+        return list(reversed(rows))
+
     # ---- memory（OPT-5）----
 
     def save_memory(

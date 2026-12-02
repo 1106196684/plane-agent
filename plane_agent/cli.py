@@ -14,6 +14,7 @@ from pathlib import Path
 from . import __version__
 from .adapter.plane import PlaneClient
 from .core.config import load_config, validate
+from .core import resources
 from .core.state import StateStore
 from .core.worker import Worker
 from .executors import available as available_executors
@@ -72,9 +73,6 @@ def trace(cfg: dict, run_id: int | None) -> None:
         return
 
     events = store.events(run_id)
-    if not events:
-        print(f"run #{run_id} 没有事件记录。")
-        return
     print(f"run #{run_id} 事件（{len(events)} 条）：")
     for e in events:
         extra = []
@@ -87,6 +85,16 @@ def trace(cfg: dict, run_id: int | None) -> None:
             f"  [{e['id']}] {e.get('created_at') or ''} {e['kind']}{suffix} "
             f"issue={str(e.get('issue_id') or '')[:12]} {e.get('payload') or ''}"
         )
+    # MEM-7：资源/模型事件没有 run_id，单独列出，便于排障"为什么这轮没动"。
+    RESOURCE_KINDS = ("resource_defer", "model_unload", "model_load", "model_load_failed")
+    res_events = store.events_by_kinds(RESOURCE_KINDS, limit=30)
+    if res_events:
+        print(f"\n资源/模型事件（最近 {len(res_events)} 条）：")
+        for e in res_events:
+            print(
+                f"  [{e['id']}] {e.get('created_at') or ''} {e['kind']} "
+                f"{e.get('payload') or ''}"
+            )
 
 
 def doctor(cfg: dict) -> None:
@@ -123,6 +131,10 @@ def doctor(cfg: dict) -> None:
             }
         )
 
+    # MEM-7：资源快照 + 闸门判定 + 当前 agent-owned 模型，便于排障"为什么没领工单"。
+    snapshot = resources.take_snapshot(cfg)
+    gate_state = resources.gate_state_from_json(store.meta_get("resource_gate_state"))
+    decision, _ = resources.evaluate_gate(snapshot, cfg, state=gate_state, now=time.time())
     result = {
         "version": __version__,
         "agent": {
@@ -134,6 +146,19 @@ def doctor(cfg: dict) -> None:
         "model": cfg.get("llm", {}).get("default_model") if cfg.get("executor") == "llm" else None,
         "llm_endpoint": _probe_llm(cfg) if cfg.get("executor") == "llm" else None,
         "poll_seconds": cfg.get("agent", {}).get("poll_seconds"),
+        "resources": {
+            "snapshot": {
+                "ram_free_mb": snapshot.ram_free_mb,
+                "ram_total_mb": snapshot.ram_total_mb,
+                "vram_free_mb": snapshot.vram_free_mb,
+                "vram_total_mb": snapshot.vram_total_mb,
+                "available_ram": snapshot.available_ram,
+                "available_vram": snapshot.available_vram,
+                "reason": snapshot.reason,
+            },
+            "gate": {"allowed": decision.allowed, "reason": decision.reason},
+            "loaded_agent_models": gateway.loaded_agent_models(cfg),
+        },
         "projects": rows,
     }
     print(json.dumps(result, ensure_ascii=False, indent=2))
@@ -185,6 +210,9 @@ def main(argv: list[str] | None = None) -> None:
     p_watch.add_argument("--interval", type=int, help="轮询秒数，覆盖配置")
     p_trace = sub.add_parser("trace", help="按时序打印某次 run 的事件")
     p_trace.add_argument("run_id", nargs="?", type=int, help="run id；省略则列出最近 5 次 run")
+    p_unload = sub.add_parser("unload", help="卸载模型：默认只卸 agent-owned；--all --yes 才全量")
+    p_unload.add_argument("--all", dest="unload_all", action="store_true", help="卸载全部已加载模型（危险）")
+    p_unload.add_argument("--yes", action="store_true", help="与 --all 同时提供才允许全量卸载")
 
     args = parser.parse_args(argv)
 
@@ -198,6 +226,20 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.mode == "trace":
         trace(cfg, args.run_id)
+        return
+
+    if args.mode == "unload":
+        lms = gateway.find_lms(cfg)
+        if lms is None:
+            sys.exit("未找到 lms，无法卸载")
+        if args.unload_all:
+            if not args.yes:
+                sys.exit("全量卸载需要显式 --all --yes；仅卸载 agent 模型请不带参数")
+            gateway.unload_all(lms)
+            print("已卸载全部已加载模型")
+        else:
+            unloaded = gateway.unload_agent_models(cfg)
+            print(json.dumps({"unloaded": unloaded}, ensure_ascii=False))
         return
 
     missing = validate(cfg)

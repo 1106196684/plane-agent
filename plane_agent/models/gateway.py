@@ -130,6 +130,25 @@ def _parse_loaded_identifiers(stdout: str) -> list[str]:
     return found
 
 
+def loaded_agent_models(cfg: dict) -> list[str]:
+    """返回 lms ps 中可见的 agent-owned 模型 identifier（观测用，不卸载）。"""
+    lms = find_lms(cfg)
+    if lms is None:
+        return []
+    try:
+        proc = _lms_run(lms, ["ps"], timeout=60)
+        if proc.returncode != 0:
+            return []
+        agent_ids = agent_model_ids(cfg)
+        return [
+            ident for ident in _parse_loaded_identifiers(proc.stdout or "")
+            if _match_agent_model(ident, agent_ids)
+        ]
+    except Exception as exc:  # noqa: BLE001
+        log.warning("读取已加载模型失败: %s", type(exc).__name__)
+        return []
+
+
 def _match_agent_model(identifier: str, agent_ids: list[str]) -> str:
     """返回匹配类型 exact / partial / ''（未命中）。
 

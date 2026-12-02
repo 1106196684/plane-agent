@@ -1,5 +1,17 @@
 # 变更说明
 
+## v0.6.3-alpha · 2026-12-02 · 模型空闲卸载与内存感知调度（MEM-1~8）
+
+目标：同一台 PC 同时承担游戏/高内存任务与 agent 执行时，降低本地模型对显存/内存的长期占用；资源不足时延后新任务，恢复后再继续。四批各自独立提交。
+
+- **开工基线**：HEAD `1a6fcb9`，工作区干净、`origin/main` 一致；compileall OK、150 项 unittest、14/14 评测。清单第 7 节观察到的 `.git-rewrite/` 在本次开工时已不存在（历史重写遗留目录已清理）。
+- **MEM-1/2/8（第一批）**：新增 `core/resources.py`——`ResourceSnapshot`/`GateDecision`/`GateState` 冻结数据类；RAM 用 `ctypes` 调 `GlobalMemoryStatusEx`，VRAM 用 argv 列表调 `nvidia-smi`（`shell=False`、5 秒超时、失败降级 RAM-only）。闸门判定为纯函数：disabled → RAM fail-open → RAM 阈值 → VRAM 阈值 → 持续空闲；资源不达标清 `first_free_at`，仅「达标但未持续够」保留；拒绝不改 `deferred_at`，由调用方写完 defer 事件再打点。`config.py::_default_cfg()` 与 `config.example.yaml` 同步新增 `resources` / `agent.resource_gate` / `local_model.idle_unload` 等键，`ttl_seconds` 由 28800 调整为 900；真实 `config.json` 未读取、未提交。新增 `tests/test_resources.py`、`tests/test_config_defaults.py`。
+- **MEM-4（第二批）**：`models/gateway.py` 新增 `agent_model_ids`（llm.default_model / agent.triage_model / routes[].model / extra_agent_models，去重保序）、`unload_agent_models`（`lms ps` 解析、exact + segment 级 partial 匹配记 `match=partial`、keep 跳过、`lms ps` 失败 no-op 告警、**不 fallback `unload --all`**）、`loaded_agent_models`（观测用）。`ensure_model` 默认只卸 agent-owned 模型；`unload_others_before_load=true` 才保留旧的全量卸载语义。定向卸载解析按 token 排除表头/状态/尺寸字段，避免 `model-a` 这类合法 ID 被误判表头。新增 `tests/test_model_lifecycle.py`。
+- **MEM-3/5/6（第三批）**：`StateStore` 新增 `meta` 表 + `meta_get/meta_set/mark_llm_activity/last_llm_activity_at/events_by_kinds`。`worker.run_once` 保持 `flush_outbox()` 先执行（Plane 写操作不受资源闸门阻塞），之后接 `_resource_gate_allows()`：拒绝时写 `resource_defer` 事件（cooldown 限流）、按 `unload_on_busy` 定向释放 agent 模型、`return 0` 不进任何工单/回复/分诊循环。放行时清 `deferred_at`。`_maybe_idle_unload` 在「无活跃/可领取工单 + 本地 endpoint + 最后 LLM 活动超过 idle_seconds」时卸载 agent 模型并写 `model_unload` 事件。`handle_issue`/`_reflection_loop`/`reply_to_comments`/`run_triage` 四类 LLM 路径全部打点，reply 与 triage 在 chat 前补 `ensure_model`，失败写 `model_load_failed` 事件并跳过该 LLM 调用。评测夹具 `eval_agent.py` 显式关资源闸门保持 hermetic。新增 `tests/test_worker_resource_gate.py`。
+- **MEM-7（第四批）**：`cli.py` 的 `doctor` 输出新增 `resources` 块（snapshot / gate / loaded_agent_models）；新增 `unload` 子命令，默认只卸 agent-owned，`--all --yes` 才允许 `lms unload --all`；`trace <run_id>` 末尾列出 `resource_defer`/`model_unload`/`model_load` 等无 run_id 的资源事件。`events_by_kinds` 支撑该查询。新增 `tests/test_cli_observability.py`。
+- **本轮验证**：四批逐批 compileall + 全量回归；最终 compileall OK、**202 项** unittest 全过、**14/14** 评测、`check_prompt.py` 通过。评测集显式关闸门，不受本机 RAM/VRAM 影响。新增配置全部用 `.get()` 兼容旧配置；未改 `config.json`；未引入第二模型或云端依赖；状态闸门 / Human Review 停点 / 一条 run 一条结论 / 租约自愈 / outbox 幂等主链路语义不变。
+- **差异记录（以代码为准）**：清单说 `lms ps` 后缀 partial 匹配，实现改为 segment 级匹配（前后是 `/ : -` 或边界）并设 6 字符最小长度，避免短名误伤用户手动加载的模型；清单第 4.3 节的手动行为验证（真实工单重置、真实卸载命令）未在本会话执行，需真实 LM Studio + Plane 环境按清单步骤走一遍。
+
 ## v0.6.2-alpha · 2026-12-01 · ISSUE-18 弃答行为专项修复（FIX-G18-1~6）
 
 来源 case：工单显式写明「ppt就行不限制风格」，模型仍以「请确认格式细节」弃答，worker 又把它判成 `too_short` 并索要格式，扩大了指令冲突。本轮只修「显式授权自由决定格式/风格」这一类，不泛化修所有反问、不变更 Plane 状态机、不改路由与标签规则、不生成二进制 `.pptx`。六项各自独立提交，便于逐项回滚。
