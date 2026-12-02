@@ -63,10 +63,10 @@ class TestFallbackRouting(unittest.TestCase):
         ctx = resolve_context(issue, cfg)
         self.assertTrue(ctx.enable_tools)
         self.assertEqual(ctx.prompt_template, "research")
-        # SEQ-1：兜底命中切到 qwen3-8b（具备 function calling），不再是代码模型。
+        # SEQ-1：兜底命中切到稳定的工具模型，不再是代码模型。
         self.assertEqual(ctx.model, cfg["agent"]["research_fallback_model"])
         self.assertNotEqual(ctx.model, cfg["llm"]["default_model"])
-        self.assertFalse(ctx.enable_thinking)  # qwen3 混合思考模型必须关思考
+        self.assertFalse(ctx.enable_thinking)  # 工具路由关思考，避免正文为空
 
     def test_empty_fallback_model_keeps_default(self):
         """SEQ-1：空串/缺键/非字符串 → 回退 default_model（一键回退路径）。"""
@@ -116,13 +116,13 @@ class TestFallbackRouting(unittest.TestCase):
     def test_research_label_route_keeps_its_own_model(self):
         cfg = _default_cfg()
         cfg["routes"] = [
-            {"labels": ["调研"], "model": "qwen/qwen3-8b", "prompt": "research", "enable_tools": True},
+            {"labels": ["调研"], "model": "qwen3.5-4b-uncensored-hauhaucs-aggressive", "prompt": "research", "enable_tools": True},
         ]
         issue = {
             "id": "i-3", "name": "调研", "description_stripped": "查今天股价", "labels": ["调研"],
         }
         ctx = resolve_context(issue, cfg)
-        self.assertEqual(ctx.model, "qwen/qwen3-8b")
+        self.assertEqual(ctx.model, "qwen3.5-4b-uncensored-hauhaucs-aggressive")
         self.assertTrue(ctx.enable_tools)
 
     def test_fallback_event_records_signal_not_full_description(self):

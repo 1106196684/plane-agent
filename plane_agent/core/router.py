@@ -5,8 +5,9 @@
 
 G21-1：标签都没命中时，再看描述是否含时效/事实信号词（今天/最新/股价…）。
 命中则补 enable_tools + research 模板，让无标签的时效工单也能联网查证。
-SEQ-1：命中时若配置了 agent.research_fallback_model（默认 qwen/qwen3-8b，
-具备 function calling 能力），切到该模型；缺键/空串/非字符串维持旧行为
+SEQ-1：命中时若配置了 agent.research_fallback_model（默认
+qwen3.5-4b-uncensored-hauhaucs-aggressive，具备稳定的 function calling 能力），
+切到该模型；缺键/空串/非字符串维持旧行为
 （仍用 llm.default_model），便于一键回退。显式标签路由始终优先。
 """
 

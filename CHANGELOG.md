@@ -1,5 +1,16 @@
 # 变更说明
 
+## v0.7.1-alpha · 2026-12-02 · 工具调用稳定性：默认模型切到 6/6 稳定模型（A1）
+
+v0.7.0-alpha 的 SEQ-5 验收未通过：`qwen/qwen3-8b` 工具调用 6 次仅 2 次触发，关键项不可复现，「可宣称治本」措辞已撤回。按验收意见拍板方案 A1——换模型，不改 prompt、不改 verifier 判定、不动状态机。
+
+- **默认模型替换**：`core/config.py` 的 `agent.research_fallback_model` 默认值、`config.example.yaml` 的 `agent.research_fallback_model` 与 `routes[调研].model` 均由 `qwen/qwen3-8b` 改为 `qwen3.5-4b-uncensored-hauhaucs-aggressive`。显式「调研」标签路由同样需要 function calling，与兜底保持同一模型，避免只修一半。`core/router.py` 文档注释同步。
+- **一键回退保留**：空串 / 缺键 / 非字符串仍回退 `llm.default_model`；`research_fallback_patterns`、`enable_tools`、`enable_thinking=False`、日期注入、SEQ-4 advisory 与 G21 诚实降级全部未改。
+- **真实配置不入库**：仓库内只改公开模板与代码默认值；本机 `config.json` 已另行把「调研」路由 `model` 同步为同一模型名（该文件受 .gitignore 保护，不进提交）。其他部署者的旧 `config.json` 仍需自行改 `agent.research_fallback_model` 与「调研」路由 `model`，README 已写明。
+- **文档回收**：README 中 6 处 `qwen3-8b` 默认/工具能力陈述改为新模型，并明确「本地基准 6/6、真机 L2 复验未完成、不宣称结项」。
+- **测试同步**：`test_router_fallback.py` 的注释与显式调研路由 fixture 改为新模型名，断言口径不变（仍校验兜底切模型、空串回退、事件 payload 一致、显式标签优先）。
+- **验证边界**：本轮仅做配置/文档变更，不新增真机工单验证；`qwen3.5-4b-uncensored-hauhaucs-aggressive` 的 6/6 来自既有本地基准复测。SEQ 关键项是否结项，以真机 L2 复验为准，本批不预判。
+
 ## v0.7.0-alpha · 2026-12-02 · 时效路由切强模型 + 系统日期注入（SEQ-1~5）
 
 GROWTH-21 真机复盘：兜底路由虽开了联网工具，但模型仍是 `qwen2.5-coder-7b-instruct`（代码模型，function calling 弱），事件日志 0 条 `tool_call`，产出里的 `[web_search(...)]` 是编造的；工单写死「今天20261201」，模型照抄过期日期得出「当前日期尚未到来」。本批切强模型 + 注入可信日期，不改 G21/G18/TRUST 既有语义。
@@ -8,7 +19,7 @@ GROWTH-21 真机复盘：兜底路由虽开了联网工具，但模型仍是 `qw
 - **SEQ-2 系统日期注入**：`llm.py` run() 在 user message 前置「当前日期（系统提供，权威）：YYYY-MM-DD / 工单内出现的日期若与此冲突，以此为准。」，仅当 `enable_tools and prompt_template=="research"` 时注入。日期取 `date.today()`、不写死、不读工单日期；放 user message 不入 system/prompt 模板（KV cache 稳定区）；来自系统故不加 untrusted marker，工单标题/描述仍受隔离。
 - **SEQ-3 测试同步**：`test_router_fallback.py` 改断言为切模型并新增空串/缺键回退、事件 payload 含 model 两例；新增 `test_research_date.py`（fake clock 精确断言、非时效路径逐字不变、system 无日期、marker 隔离）5 项。16 条评测无需改动、保持通过。
 - **SEQ-4 无 tool_call 防呆（建议项）**：`verifier.py` 新增独立 `missing_search_evidence()` 与 finding code，不接入 `verify_output` 主判定（避免触发修正轮）；worker 仅 research 路径在成功时检查 `runtime["tool_calls_done"]`，0 次 web_search 却含来源引用则记一条 `verify` 事件（`severity=advisory`），不判失败、不进 memory「已完成」。新增 `test_missing_search_evidence.py` 4 项。
-- **SEQ-5 真机验证（关键项通过）**：`python -B tests/bench_toolcall.py qwen/qwen3-8b` 场景 A 出现真实 `tool_call: web_search(...)`（工具调用数 1）、场景 B 0 误调、场景 C 不编造。标准 11 满足，本批可宣称治本。
+- **SEQ-5 真机验证（关键项未通过，本批部分通过、不结项）**：`python -B tests/bench_toolcall.py qwen/qwen3-8b` 场景 A 工具调用不可复现——执行会话追加 4 次实测为 1/1/0/0（工具调用数），与复核会话 2 次 0 合并为 2/6；场景 B 0 误调、场景 C 不编造两项正确。按基线第 3 节「标准 11 不过则不得结项」，本批**不宣称治本**。qwen3-8b 的本地 function calling 触发不稳定，待换模型 / 强化工具引导 / 接受诚实降级方案解决后复验。原「关键项通过 / 可宣称治本」措辞过度，已按验收意见撤回。
 - **验证**：compileall OK、257 项 unittest（246 + 11 新增）、16/16 评测、`check_prompt.py` OK。未新增模型下载、未改 prompt 正文规则、未削弱 G21/G18/TRUST 语义。
 
 ## v0.6.6-alpha · 2026-12-02 · CI 接入与分层验收（CI-1~3）

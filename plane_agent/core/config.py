@@ -82,7 +82,8 @@ def _default_cfg() -> dict:
             "research_fallback_patterns": list(DEFAULT_RESEARCH_FALLBACK_PATTERNS),
             # SEQ-1：兜底命中时切到具备 function calling 能力的模型。
             # 非空字符串 → 覆盖 llm.default_model；空串 / 缺键 / 非字符串 → 维持旧行为（可一键回退）。
-            "research_fallback_model": "qwen/qwen3-8b",
+            # 工具调用稳定性：默认改为复测 6/6 稳定的模型；旧值 qwen/qwen3-8b 复测仅 2/6。
+            "research_fallback_model": "qwen3.5-4b-uncensored-hauhaucs-aggressive",
             # ---- 跨 run 重复结论评论抑制（G21-4）----
             # 最近 N 条结论评论指纹相同则不再发新评论；0 = 关闭抑制。
             "repeat_comment_window": 3,

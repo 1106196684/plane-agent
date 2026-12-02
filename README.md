@@ -102,7 +102,9 @@ plane-agent watch
 
 > Windows 提示：如果 `python` 指向的是 Windows Store 占位符（执行报 "Python was not found"），用你实际安装的 Python 解释器绝对路径，或仓库里的 `run_once.bat` / `start_agent.bat` 入口。
 
-想用它联网查资料？给工单打"调研"标签，或者什么都不打、直接在描述里写"今天/最新"这类时效词——现在会自动联网并切到 qwen3-8b。方法是把 Tavily 的 key 放进环境变量 `TAVILY_API_KEY`（免费 1000 次/月，不用绑卡）。没有 key 也能跑：会老老实实说"现在查不了"并列出该搜的关键词，不会编造来源。
+想用它联网查资料？给工单打"调研"标签，或者什么都不打、直接在描述里写"今天/最新"这类时效词——现在会自动联网并切到 `qwen3.5-4b-uncensored-hauhaucs-aggressive`。方法是把 Tavily 的 key 放进环境变量 `TAVILY_API_KEY`（免费 1000 次/月，不用绑卡）。没有 key 也能跑：会老老实实说"现在查不了"并列出该搜的关键词，不会编造来源。
+
+> 旧模板默认模型 `qwen/qwen3-8b` 的工具调用 6 次里只触发 2 次，已不再作为兜底默认。如果你用的是旧 `config.json`，需自行把 `agent.research_fallback_model` 和「调研」路由的 `model` 改成上面这个模型名，模板不会自动覆盖真实配置。
 
 联网路径还会自动在提问里注入**系统当天日期**，工单里写死的过期日期（比如"今天20261201"）不会再把模型带偏。
 
@@ -115,7 +117,7 @@ plane-agent watch
 | 配置项 | 正确值 | 为什么 |
 |---|---|---|
 | `local_model.parallel` | **必须是 1** | LM Studio 默认 4，会让 KV cache ×4 撑爆 8GB 显存，速度掉 4 倍 |
-| 模型 ID | 用 LM Studio `/models` 返回的**短 id**（如 `qwen/qwen3-8b`） | 不是完整的 gguf 文件路径 |
+| 模型 ID | 用 LM Studio `/models` 返回的**短 id**（如 `qwen3.5-4b-uncensored-hauhaucs-aggressive`） | 不是完整的 gguf 文件路径 |
 | 思考型模型 | 设 `enable_thinking: false` | 否则 token 全进 `reasoning_content`，正文是空的 |
 | `agent.lease_timeout_minutes` | 大于"模型冷启动 + 单次最长执行" | 默认 30 分钟足够宽松；跑长脚本要调大 |
 
@@ -173,12 +175,12 @@ plane_agent/
 |---|---|
 | `plane.api_token` | bot 的 API token。建议用环境变量 `PLANE_AGENT_TOKEN` 注入，不要明文写进 config |
 | `plane.agent_user_id` | bot 成员的 user_id，在 Plane 里给 bot 建号后查 |
-| `llm.default_model` | 默认模型（未命中路由时用）。LM Studio 里用 `/models` 端点返回的 id，如 `qwen2.5-coder-7b-instruct`、`qwen/qwen3-8b` |
+| `llm.default_model` | 默认模型（未命中路由时用）。LM Studio 里用 `/models` 端点返回的 id，如 `qwen2.5-coder-7b-instruct`、`qwen3.5-4b-uncensored-hauhaucs-aggressive` |
 | `local_model.parallel` | 必须设为 `1`。LM Studio 默认 parallel=4 会让 KV cache ×4 溢出显存，速度掉 4 倍 |
 | `routes` | 标签 → 模型 + prompt 模板的路由规则，顺序匹配第一条 |
 | `agent.lease_timeout_minutes` | 自愈租约超时（默认 30 分钟）。工单停在「处理中」超过此值没回填，就判定 worker 崩溃并自动退回 Todo 重跑。要大于单条工单最长执行时间 |
 | `agent.research_fallback_patterns` | 无标签工单的时效信号词表（默认含"今天/最新/股价"等），命中即自动开联网 + research 模板。设为空列表 `[]` 可关闭兜底 |
-| `agent.research_fallback_model` | 兜底命中时切入的模型，默认 `qwen/qwen3-8b`（调研已验证能真实调用工具）。空串 / 不设则维持默认模型，可一键回退 |
+| `agent.research_fallback_model` | 兜底命中时切入的模型，默认 `qwen3.5-4b-uncensored-hauhaucs-aggressive`（本地复测 6/6 稳定触发 `web_search`；旧默认 `qwen/qwen3-8b` 仅 2/6）。空串 / 不设则维持默认模型，可一键回退 |
 | `agent.repeat_comment_window` | 跨 run 重复结论评论抑制窗口，默认 3；设 0 关闭抑制 |
 | `agent.resource_gate.enabled` | 资源闸门总开关。内存/显存不足时整轮延后，不领工单、不加载模型 |
 | `local_model.idle_unload` | 空闲主动卸载：agent 模型闲置超过 `idle_seconds` 且无活跃工单时自动卸载，不碰你手动加载的模型 |
@@ -193,7 +195,7 @@ plane_agent/
 ```yaml
 routes:
   - labels: ["调研", "research"]
-    model: "qwen/qwen3-8b"
+    model: "qwen3.5-4b-uncensored-hauhaucs-aggressive"
     prompt: "research"
     enable_thinking: false
     enable_tools: true      # 允许联网搜索（需 TAVILY_API_KEY）
@@ -204,19 +206,20 @@ routes:
 
 ## 模型路由与显存管理
 
-- **路由优先级**：显式标签路由 > 无标签时效兜底 > 默认。兜底命中时自动开联网、用 research 模板，并切到 `agent.research_fallback_model`（默认 `qwen/qwen3-8b`，真机验证会真实发出 `web_search` 工具调用）。显式标签始终优先——打了"代码"标签的工单即使含时效词也不会被兜底改写。只有默认路径才用 `llm.default_model`。
+- **路由优先级**：显式标签路由 > 无标签时效兜底 > 默认。兜底命中时自动开联网、用 research 模板，并切到 `agent.research_fallback_model`（默认 `qwen3.5-4b-uncensored-hauhaucs-aggressive`）。显式标签始终优先——打了"代码"标签的工单即使含时效词也不会被兜底改写。只有默认路径才用 `llm.default_model`。
+- **工具调用现状**：兜底与「调研」路由默认已切到 `qwen3.5-4b-uncensored-hauhaucs-aggressive`，本地基准 `tests/bench_toolcall.py` 场景 A 连续 6 次均触发 `web_search`（旧默认 `qwen/qwen3-8b` 为 2/6，已撤回其"可宣称治本"的陈述）。**真机工单 L2 复验尚未完成**，因此仍不宣称问题已结项；未触发工具时继续走 G21-2 的诚实降级（列出该搜的关键词）与 SEQ-4 的 advisory 留痕防编造。历史实测记录见 `CHANGELOG.md` 的 SEQ-5 条目。
 - **8GB 显存装不下两个 7-8B 模型**。gateway 默认只卸载 agent 自己加载过的模型（按 `lms ps` 精确匹配，**不再 `lms unload --all`**），你手动加载的模型不会被误卸。要恢复旧的"全卸"行为可设 `local_model.unload_others_before_load: true`。
 - **资源闸门**：`agent.resource_gate.enabled` 打开后，本机内存/显存不足就整轮延后——不领工单、不加载模型；已排队的 outbox 补发不受影响。`unload_on_busy` 会在忙时顺手卸掉 agent 模型腾地方。
 - **空闲卸载**：`local_model.idle_unload` 打开后，agent 模型闲置超过 `idle_seconds` 且没有活跃工单时自动卸载（模型 TTL 默认 900 秒）。手动触发用 `plane-agent unload`，`--all --yes` 才卸全部。
 - 可观测：`plane-agent doctor` 的 `resources` 块看实时 RAM/VRAM 与闸门判定；`plane-agent trace` 看 `resource_defer` / `model_load` / `model_unload` / `model_load_failed` 四类资源事件。
 - LM Studio 的 `settings.json` 里 `jitModelTTL` 会覆盖 gateway 传的 `--ttl`，以 LM Studio 设置为准。
-- 模型 ID 用 LM Studio `/models` 端点返回的短 id（如 `qwen/qwen3-8b`），不是完整 gguf 文件路径。
+- 模型 ID 用 LM Studio `/models` 端点返回的短 id（如 `qwen3.5-4b-uncensored-hauhaucs-aggressive`），不是完整 gguf 文件路径。
 
 ## 联网调研
 
 调研类路由开启 `enable_tools` 并配置 `TAVILY_API_KEY` 后，执行器进入 agentic 循环：模型判断需要查证时输出 `web_search` 工具调用 → 本地执行 Tavily 搜索 → 结果以 `role=tool` 回填 → 模型基于结果作答并标注来源，最多 3 轮防死循环。
 
-- 工具调用能力取决于模型：qwen3-8b 实测输出标准 `tool_calls`、拿到结果不编造；coder-7b（代码模型）不会用工具，所以只给调研路由开。
+- 工具调用能力取决于模型：`qwen3.5-4b-uncensored-hauhaucs-aggressive` 本地基准 6/6 稳定输出 `tool_calls`、拿到结果不编造；旧默认 `qwen/qwen3-8b` 仅 2/6；coder-7b（代码模型）不会用工具，所以只给调研路由开。
 - 没有 key 或搜索失败时，工具返回明确的降级文本，模型会把事实列入「风险与不确定性」而不是编造。
 - 搜索结果按长度截断，保护本地模型有限的上下文。
 

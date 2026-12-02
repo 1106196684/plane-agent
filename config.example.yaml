@@ -72,9 +72,11 @@ agent:
     - "截至"
     - "价格"
     - "股价"
-  # SEQ-1：兜底命中时切到该模型（需具备 function calling 能力，本地已下载 qwen3-8b）。
+  # SEQ-1：兜底命中时切到该模型（需具备 function calling 能力）。
+  # 默认用工具调用复测 6/6 稳定的模型；旧值 qwen/qwen3-8b 复测仅 2/6，已不再作为默认。
   # 留空字符串 "" 可回退到 llm.default_model（旧行为，可一键回退）。
-  research_fallback_model: "qwen/qwen3-8b"
+  # 注意：真实 config.json 里的旧值不会被本模板自动覆盖，需自行改成同一模型名。
+  research_fallback_model: "qwen3.5-4b-uncensored-hauhaucs-aggressive"
 
   # ---- 跨 run 重复结论评论抑制（G21-4）----
   # 最近 N 条结论评论的核心文本指纹相同 → 本次不再发新评论，只 patch 状态并记事件。
@@ -159,7 +161,8 @@ web_search:
 # 未命中任何规则 → 用 llm.default_model + prompts/default.md
 routes:
   - labels: ["调研", "research"]
-    model: "qwen/qwen3-8b"
+    # 显式调研路由同样需要 function calling，与 agent.research_fallback_model 保持一致。
+    model: "qwen3.5-4b-uncensored-hauhaucs-aggressive"
     prompt: "research"
     enable_thinking: false
     enable_tools: true      # 调研路由允许联网搜索（需配 TAVILY_API_KEY）
