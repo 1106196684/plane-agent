@@ -18,6 +18,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from plane_agent.core import router  # noqa: E402
 from plane_agent.core.state import StateStore  # noqa: E402
 from plane_agent.core.worker import Worker  # noqa: E402
 from plane_agent.executors.base import ExecutionContext  # noqa: E402
@@ -86,15 +87,25 @@ class EvalPlane:
 
 
 class FakeExecutor:
-    def __init__(self, output, error=None) -> None:
+    def __init__(self, output, error=None, tool_name="") -> None:
         self.output = output
         self.error = error
+        self.tool_name = tool_name
         self.calls = 0
 
     def run(self, issue, ctx: ExecutionContext) -> str:
         self.calls += 1
         if self.error:
             raise RuntimeError(self.error)
+        # G21-1：fixture 按 ctx.enable_tools 记一条 tool_call 事件，
+        # 用于观测「无标签时效工单是否真的拿到联网工具」。路由没开工具就没有事件。
+        if self.tool_name and ctx.enable_tools:
+            store = (ctx.runtime or {}).get("store")
+            if store is not None:
+                store.log_event(
+                    "tool_call", issue_id=str(issue.get("id") or ""),
+                    payload={"tool": self.tool_name},
+                )
         return self.output or ""
 
 
@@ -109,8 +120,15 @@ def make_worker(plane: EvalPlane, store: StateStore, executor: FakeExecutor) -> 
             "reply_comments": False,
             # MEM-3：评测是离线的，显式关资源闸门，避免依赖本机 RAM/VRAM 或 nvidia-smi。
             "resource_gate": {"enabled": False},
+            # G21-4：评测是一轮一库，关闭跨 run 评论抑制，不改变既有 case 的评论数口径。
+            "repeat_comment_window": 0,
         },
         "executor": "llm",
+        # G21-1：给评测 fixture 一组显式路由，用于验证标签优先 / 兜底不误伤。
+        "routes": [
+            {"labels": ["调研", "research"], "prompt": "research", "enable_tools": True},
+            {"labels": ["代码", "code", "coding"], "prompt": "code", "enable_tools": False},
+        ],
     }
     worker = Worker(cfg, plane, store)  # type: ignore[arg-type]
     worker._patcher = mock.patch("plane_agent.core.worker.get_executor", return_value=executor)
@@ -134,6 +152,7 @@ def make_issue(case: dict) -> dict:
         "description_html": f"<p>{inp.get('description', '')}</p>",
         "description_stripped": inp.get("description", ""),
         "sequence_id": 1,
+        "labels": inp.get("labels", []),  # G21-1：case-016 用显式「代码」标签验证路由优先
         "state": "st-ready" if inp.get("state") == "ready" else "st-backlog",
         "assignees": ["bot-1"],
         "updated_at": "2026-12-01T00:00:00+00:00",
@@ -170,7 +189,9 @@ def run_case(case: dict) -> dict:
         issue = make_issue(case)
         plane = EvalPlane(issue)
         store = StateStore(Path(tempfile.mkdtemp()) / "agent.db")
-        executor = FakeExecutor(inp.get("executor_output"), inp.get("executor_error"))
+        executor = FakeExecutor(
+            inp.get("executor_output"), inp.get("executor_error"), inp.get("tool_name", "")
+        )
         worker = make_worker(plane, store, executor)
 
         # FIX-G18-5：观测 handle_issue 是否真的调用了修正轮（case-013 断言用）。
@@ -184,56 +205,79 @@ def run_case(case: dict) -> dict:
 
         worker._reflection_loop = _spy_reflect
 
-        if inp.get("state") == "backlog":
-            # 闸门测试：run_once 不应领取该工单
-            handled = worker.run_once()
-            observed = {
-                "comment_count": len(plane.comments_added),
-                "executor_called": executor.calls > 0,
-                "state": "unchanged",
-                "handled": handled,
-            }
-        else:
-            try:
-                # OPT-6：带 revised_output 的用例模拟修正轮（mock providers.chat），
-                # 其余用例不需要修正，保持原有行为。
-                revised = inp.get("revised_output")
-                if revised is not None:
-                    resp = {
-                        "choices": [{
-                            "message": {"content": revised},
-                            "finish_reason": "stop",
-                        }]
-                    }
-                    with mock.patch("plane_agent.models.providers.chat", return_value=resp):
+        # G21-1：观测路由结果（enable_tools / prompt_template），不改行为。
+        route_seen: dict = {}
+        _orig_resolve = router.resolve_context
+
+        def _spy_resolve(issue_arg, cfg_arg, labels_arg=None, **kw):
+            resolved = _orig_resolve(issue_arg, cfg_arg, labels_arg, **kw)
+            route_seen["enable_tools"] = resolved.enable_tools
+            route_seen["prompt_template"] = resolved.prompt_template
+            return resolved
+
+        resolve_patcher = mock.patch(
+            "plane_agent.core.worker.router.resolve_context", _spy_resolve
+        )
+        resolve_patcher.start()
+        try:
+            if inp.get("state") == "backlog":
+                # 闸门测试：run_once 不应领取该工单
+                handled = worker.run_once()
+                observed = {
+                    "comment_count": len(plane.comments_added),
+                    "executor_called": executor.calls > 0,
+                    "state": "unchanged",
+                    "handled": handled,
+                }
+            else:
+                try:
+                    # OPT-6：带 revised_output 的用例模拟修正轮（mock providers.chat），
+                    # 其余用例不需要修正，保持原有行为。
+                    revised = inp.get("revised_output")
+                    if revised is not None:
+                        resp = {
+                            "choices": [{
+                                "message": {"content": revised},
+                                "finish_reason": "stop",
+                            }]
+                        }
+                        with mock.patch("plane_agent.models.providers.chat", return_value=resp):
+                            worker.handle_issue(PROJECT, issue, STATES)
+                            worker.flush_outbox()
+                    else:
                         worker.handle_issue(PROJECT, issue, STATES)
                         worker.flush_outbox()
+                    err = None
+                except Exception as exc:  # noqa: BLE001
+                    err = exc
+                all_text = "\n".join(plane.comments_added)
+                delivery = [c for c in plane.comments_added if "已完成" in c or "没能完成" in c or "太短" in c or "缺信息" in c]
+                if any(p.get("state") == "st-review" for p in plane.patches):
+                    final_state = "review"
+                elif any(p.get("state") == "st-backlog" for p in plane.patches):
+                    final_state = "backlog"
                 else:
-                    worker.handle_issue(PROJECT, issue, STATES)
-                    worker.flush_outbox()
-                err = None
-            except Exception as exc:  # noqa: BLE001
-                err = exc
-            all_text = "\n".join(plane.comments_added)
-            delivery = [c for c in plane.comments_added if "已完成" in c or "没能完成" in c or "太短" in c or "缺信息" in c]
-            if any(p.get("state") == "st-review" for p in plane.patches):
-                final_state = "review"
-            elif any(p.get("state") == "st-backlog" for p in plane.patches):
-                final_state = "backlog"
-            else:
-                final_state = "unchanged"
-            observed = {
-                "all_text": all_text,
-                "comment_count": len(plane.comments_added),
-                "delivery_comment_count": len(delivery),
-                "executor_called": executor.calls > 0,
-                "state": final_state,
-                "review_state_patched": any(p.get("state") == "st-review" for p in plane.patches),
-                "no_stacktrace": "Traceback" not in all_text,
-                "error": type(err).__name__ if err else None,
-                "reflection_called": bool(reflection_calls),
-            }
-        stop_patchers(worker)
+                    final_state = "unchanged"
+                observed = {
+                    "all_text": all_text,
+                    "comment_count": len(plane.comments_added),
+                    "delivery_comment_count": len(delivery),
+                    "executor_called": executor.calls > 0,
+                    "state": final_state,
+                    "review_state_patched": any(p.get("state") == "st-review" for p in plane.patches),
+                    "no_stacktrace": "Traceback" not in all_text,
+                    "error": type(err).__name__ if err else None,
+                    "reflection_called": bool(reflection_calls),
+                    # G21-1 / G21-3：路由与记忆的可观测代理
+                    "route_enable_tools": route_seen.get("enable_tools"),
+                    "route_prompt_template": route_seen.get("prompt_template"),
+                    "route_fallback_count": len(store.events_by_kinds(("route_fallback",))),
+                    "tool_call_count": len(store.events_by_kinds(("tool_call",))),
+                    "memory_overview": (store.latest_memory(issue["id"]) or {}).get("overview", ""),
+                }
+        finally:
+            resolve_patcher.stop()
+            stop_patchers(worker)
 
     diffs: list[str] = []
     if "comment_contains" in expect:
@@ -248,6 +292,8 @@ def run_case(case: dict) -> dict:
         "state", "comment_count", "executor_called", "review_state_patched",
         "no_stacktrace", "delivery_comment_count", "triaged_column_present",
         "legacy_row_preserved", "reflection_called",
+        "route_enable_tools", "route_prompt_template", "route_fallback_count",
+        "tool_call_count",
     ):
         if key in expect and observed.get(key) != expect[key]:
             diffs.append(f"{key}: 期望 {expect[key]!r}，实际 {observed.get(key)!r}")

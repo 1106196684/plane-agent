@@ -17,6 +17,14 @@ except ImportError:  # pragma: no cover - 无 yaml 时回退 JSON
 
 
 # 环境变量 → config 路径的映射（用于把密钥从 env 注入到嵌套结构）
+# G21-1：时效/事实类工单的兜底信号词。router.py 从此处读取默认表，保证配置模板、
+# 默认值与判定逻辑单一来源。命中且未命中任何显式标签路由时，自动补联网工具 +
+# research 模板（不改模型，避免额外模型依赖）。
+DEFAULT_RESEARCH_FALLBACK_PATTERNS = [
+    "今天", "今日", "最新", "近期", "现在", "近况", "新闻", "大事记",
+    "发布", "上市", "结果", "截至", "价格", "股价",
+]
+
 _ENV_MAP = {
     "PLANE_BASE_URL": ("plane", "base_url"),
     "PLANE_WORKSPACE_SLUG": ("plane", "workspace_slug"),
@@ -68,6 +76,13 @@ def _default_cfg() -> dict:
             "memory_window": 5,
             "reflection_rounds": 1,
             "reflection_min_findings": 1,
+            # ---- 时效/事实类工单兜底路由（G21-1）----
+            # 无标签工单描述命中任一信号词时，自动 enable_tools + research 模板。
+            # 显式标签路由优先；设为空列表可关闭兜底。
+            "research_fallback_patterns": list(DEFAULT_RESEARCH_FALLBACK_PATTERNS),
+            # ---- 跨 run 重复结论评论抑制（G21-4）----
+            # 最近 N 条结论评论指纹相同则不再发新评论；0 = 关闭抑制。
+            "repeat_comment_window": 3,
             # ---- 资源闸门（MEM-1/2）：不足则整轮延后，不领取工单、不加载模型 ----
             "resource_gate": {
                 "enabled": True,
@@ -102,7 +117,6 @@ def _default_cfg() -> dict:
             },
         },
         "resources": {
-            "enabled": True,
             "gpu_index": 0,
             "nvidia_smi_bin": "",
             "nvidia_smi_timeout_seconds": 5,

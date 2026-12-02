@@ -54,6 +54,31 @@ agent:
   reflection_rounds: 1        # 修正轮上限；0 = 完全退回旧行为
   reflection_min_findings: 1  # 至少几条问题才触发修正
 
+  # ---- 时效/事实类工单兜底路由（G21-1）----
+  # 无标签工单描述命中下列任一信号词时，自动开启联网工具 + research 模板，
+  # 仍用 llm.default_model（不额外加载模型）。显式标签路由命中时优先，兜底不生效。
+  # 设为空列表 [] 可关闭兜底。每项也可写正则。
+  research_fallback_patterns:
+    - "今天"
+    - "今日"
+    - "最新"
+    - "近期"
+    - "现在"
+    - "近况"
+    - "新闻"
+    - "大事记"
+    - "发布"
+    - "上市"
+    - "结果"
+    - "截至"
+    - "价格"
+    - "股价"
+
+  # ---- 跨 run 重复结论评论抑制（G21-4）----
+  # 最近 N 条结论评论的核心文本指纹相同 → 本次不再发新评论，只 patch 状态并记事件。
+  # 0 = 关闭抑制，恢复每次都发。
+  repeat_comment_window: 3
+
   # ---- 心跳：长任务期间每 N 秒更新一次进度评论（原地编辑，不刷屏）----
   heartbeat_seconds: 60
 
@@ -97,8 +122,8 @@ local_model:
     unload_on_busy: true # 资源闸门拒绝时主动释放 agent 模型，给游戏/高内存任务让路
 
 # ---- 资源采样（MEM-1）：闸门判定用的 RAM/VRAM 数据来源 ----
+# 采样始终可用，不设总开关；是否真正生效由 agent.resource_gate.enabled 控制。
 resources:
-  enabled: true
   gpu_index: 0
   nvidia_smi_bin: ""     # 留空用 PATH 里的 nvidia-smi；也可写绝对路径
   nvidia_smi_timeout_seconds: 5

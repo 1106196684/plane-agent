@@ -228,5 +228,48 @@
       "review_state_patched": false
     },
     "root_cause": "二次弃答时必须 fail loud，但移交文案不得反向要求用户补充已被授权自由决定的格式"
+  },
+  {
+    "id": "case-015",
+    "name": "无标签时效工单应自动拿到联网工具并给出诚实降级正文",
+    "input": {
+      "name": "去看看今天AI有什么大事记",
+      "description": "去看看今天AI有什么大事记，尤其是国外的ai内容或者国内的，比如qwen4.0，看看今天有什么最新发布。",
+      "executor_output": "当前无法核实实时信息。为完成该任务需要检索的关键词：AI 今日大事记、qwen4.0 发布消息、国外 AI 最新新闻。",
+      "tool_name": "web_search",
+      "state": "ready"
+    },
+    "expect": {
+      "route_enable_tools": true,
+      "route_prompt_template": "research",
+      "route_fallback_count": 1,
+      "tool_call_count": 1,
+      "comment_contains": "当前无法核实实时信息",
+      "comment_not_contains": "请把要什么产物、什么格式",
+      "state": "review",
+      "review_state_patched": true
+    },
+    "root_cause": "GROWTH-21：无标签时效工单默认没工具导致必然弃答；兜底路由应补联网能力，降级时也要给有正文的诚实说明"
+  },
+  {
+    "id": "case-016",
+    "name": "显式代码标签工单含时效词也不被兜底路由误伤",
+    "input": {
+      "name": "写个脚本抓今天的AI新闻",
+      "description": "请写一个脚本抓取今天最新的AI新闻，输出标题和链接列表，按时间排序。",
+      "labels": ["代码"],
+      "executor_output": "脚本使用 requests 抓取页面并解析标题与链接，输出结构化列表供后续处理。",
+      "tool_name": "web_search",
+      "state": "ready"
+    },
+    "expect": {
+      "route_enable_tools": false,
+      "route_prompt_template": "code",
+      "route_fallback_count": 0,
+      "tool_call_count": 0,
+      "state": "review",
+      "review_state_patched": true
+    },
+    "root_cause": "G21-1 非目标：显式标签路由优先，打了「代码」标签的工单即使含时效词也不自动开工具"
   }
 ]

@@ -338,18 +338,35 @@ _DEFAULT_SHORT_NEXT = (
     "工单已退回 Backlog。请把要什么产物、什么格式、可参考的素材写进描述，改完会自动再试。"
 )
 _DEFAULT_VERIFY_NEXT = "请把要什么产物、条数与格式写清楚，改完描述会自动重试。"
+# G21-5：时效/事实任务缺联网能力时的移交文案。问题不在格式，不能让用户补格式/素材。
+_REALTIME_HANDOFF_BODY = (
+    "待核实：本任务需要联网核实实时信息，但本次执行未启用联网检索，未交付正文。\n"
+    "可选做法：给工单打「调研」标签后重跑；或确认已配置联网检索密钥。"
+)
+_REALTIME_HANDOFF_NEXT = "工单已退回 Backlog。改完会自动再试。"
 
 
-def abstention_copy(issue: dict, default_body: str, default_next: str) -> tuple[str, str]:
-    """FIX-G18-4：按工单是否显式授权自由格式，选择移交文案的 (body, next_step)。
+def abstention_copy(
+    issue: dict, default_body: str, default_next: str, cfg: dict | None = None
+) -> tuple[str, str]:
+    """FIX-G18-4 + G21-5：按工单情况选择移交文案的 (body, next_step)。
 
-    判定复用 verifier 的 issue_allows_free_format，保证与弃答 finding 同一正则，
-    不出现"verifier 判成弃答、文案却仍索要格式"的口径分裂。
+    优先级：free_format（FIX-G18）> realtime_signal（G21-5）> 默认。
+    free_format 判定复用 verifier 的 issue_allows_free_format，与弃答 finding
+    同一正则；realtime 判定复用 router 的 realtime_signal，与兜底路由同一词表，
+    不出现"路由判成时效、文案却索要格式"的口径分裂。cfg 不传时不启用时效分支。
     """
+    from .router import realtime_signal
     from .verifier import issue_allows_free_format
 
     if issue_allows_free_format(issue):
         return _FREE_FORMAT_HANDOFF_BODY, _FREE_FORMAT_HANDOFF_NEXT
+    if (
+        cfg is not None
+        and "待确认" in default_body
+        and realtime_signal(issue, cfg)
+    ):
+        return _REALTIME_HANDOFF_BODY, _REALTIME_HANDOFF_NEXT
     return default_body, default_next
 
 
@@ -371,6 +388,15 @@ def conclusion_fingerprint(html: str) -> str | None:
         return None
     end = html.find(_CONCLUSION_MARKER_SUFFIX, len(_CONCLUSION_MARKER_PREFIX))
     return html[len(_CONCLUSION_MARKER_PREFIX):end] if end >= 0 else None
+
+
+def conclusion_text_fingerprint(html: str) -> str:
+    """G21-4：结论评论正文（不含隐藏标记）的指纹。
+
+    与成功路径既有的 hashlib.sha256(conclusion)[:16] 完全同口径，
+    供跨 run 重复抑制与 P2-1 幂等去重共用一把尺子，不另造轮子。
+    """
+    return hashlib.sha256((html or "").encode("utf-8")).hexdigest()[:16]
 
 
 class Worker:
@@ -438,6 +464,90 @@ class Worker:
             payload={"status": status, "elapsed_ms": elapsed_ms, "error": err[:120]},
         )
 
+    def _ensure_model(
+        self, path: str, model: str, issue_id: str | None = None,
+    ) -> bool:
+        """MEM-7 补齐：统一模型保障入口，成功/失败都落事件，闭合 trace 观测。
+
+        path 取 handle / reflection / triage / reply；payload 只记路径与模型名，
+        不含 URL、token 等敏感字段。返回 gateway.ensure_model 原值，
+        各调用方原有的失败处理语义（warning / 跳过 / 仍尝试）保持不变。
+        """
+        ok = gateway.ensure_model(self.cfg, model)
+        self.store.log_event(
+            "model_load" if ok else "model_load_failed",
+            issue_id=issue_id,
+            payload={"path": path, "model": model},
+        )
+        return ok
+
+    def _save_run_memory(
+        self, issue_id: str, issue: dict, output: str, *,
+        window: int = 5, status: str = "", error: str = "",
+    ) -> None:
+        """OPT-5 / G21-3：写三段式摘要。
+
+        status 非空 = 本轮未交付（too_short / abstention / verification_failed），
+        overview 写「未交付（原因）」；成功校验通过后才写「已完成」。
+        写 memory 事件带 status，便于从 trace 区分弃答与正常产出。
+        """
+        from .memory import build_summary
+
+        summary = build_summary(issue, output, error=error, status=status)
+        self.store.save_memory(
+            issue_id, summary["overview"], summary["steps"], summary["todos"],
+            max(1, window),
+        )
+        if status or error:
+            self.store.log_event(
+                "memory", issue_id=issue_id,
+                payload={"status": status, "error": error[:80], "delivered": False},
+            )
+
+    def _repeat_conclusion(self, project_id: str, issue_id: str, html: str) -> bool:
+        """G21-4：跨 run 重复结论评论判定。返回 True 表示本次应抑制新评论。
+
+        复用 P2-1 的 conclusion_marker / conclusion_fingerprint：所有结论评论
+        都打隐藏指纹标记，发送前扫描同一 issue 最近 N 条历史结论评论，
+        核心文本指纹相同就不再发新评论（记 repeat_comment 事件供 trace 观测）。
+        N = agent.repeat_comment_window，0 = 关闭抑制。扫描失败 fail-open。
+        """
+        window = max(0, int(self.agent_cfg.get("repeat_comment_window", 3)))
+        if window == 0:
+            return False
+        fp = conclusion_text_fingerprint(html)
+        try:
+            existing = self.plane.comments(project_id, issue_id)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("跨 run 重复评论扫描失败，照常发送: %s", exc)
+            return False  # fail-open：漏抑制可修复，漏发不可挽回
+        recent: list[str] = []
+        for c in existing or []:
+            cfp = conclusion_fingerprint(c.get("comment_html") or "")
+            if cfp is not None:
+                recent.append(cfp)
+        recent = recent[-window:]
+        if fp not in recent:
+            return False
+        self.store.log_event(
+            "repeat_comment", issue_id=issue_id,
+            payload={"fingerprint": fp, "window": window,
+                     "count": recent.count(fp) + 1, "suppressed": True},
+        )
+        log.info(
+            "跨 run 重复结论评论被抑制 %s (%s，近 %d 条中第 %d 次)",
+            issue_id[:8], fp, window, recent.count(fp) + 1,
+        )
+        return True
+
+    def _send_conclusion(self, project_id: str, issue_id: str, html: str) -> bool:
+        """G21-4：失败路径直发一条结论评论。返回 True 表示已发送、False 表示被抑制。"""
+        if self._repeat_conclusion(project_id, issue_id, html):
+            return False
+        fp = conclusion_text_fingerprint(html)
+        self.plane.add_comment(project_id, issue_id, conclusion_marker(fp) + html)
+        return True
+
     def _reflection_loop(
         self, issue: dict, output: str, ctx, run_id: int | None, prompt_ver: str
     ) -> tuple[str, bool]:
@@ -493,7 +603,9 @@ class Worker:
         ]
         try:
             # MEM-6：修正轮也走本地模型保障；失败不留半截产出，交回调用方走失败路径。
-            if self.cfg.get("executor") == "llm" and not gateway.ensure_model(self.cfg, model):
+            if self.cfg.get("executor") == "llm" and not self._ensure_model(
+                "reflection", model, issue["id"]
+            ):
                 log.error("修正轮模型 %s 加载失败，放弃修正", model)
                 log_verify(["model_load_failed"], "reflection_model_load_failed", abstained=True)
                 return output, False
@@ -563,7 +675,9 @@ class Worker:
 
         # 路由：决定 executor 用哪个模型 / prompt
         label_names = self._label_names(project)
-        ctx: ExecutionContext = router.resolve_context(issue, self.cfg, label_names)
+        ctx: ExecutionContext = router.resolve_context(
+            issue, self.cfg, label_names, store=self.store
+        )
         # ADV-3：给工具执行器注入运行时（Plane 连接 + 当前工单/项目/状态）。
         # 只有开启工具的路由会用；不开启时这段只是挂个 dict，零副作用。
         # OPT-5：重跑时读回该工单最近一次三段式摘要，注入 user message 前置段落。
@@ -580,7 +694,7 @@ class Worker:
 
         # 按工单实际路由到的模型确保已加载（调研等路由会切到非默认模型）
         if self.cfg.get("executor") == "llm" and ctx.model:
-            if not gateway.ensure_model(self.cfg, ctx.model):
+            if not self._ensure_model("handle", ctx.model, issue["id"]):
                 log.warning("模型 %s 加载失败，仍尝试执行", ctx.model)
 
         progress.step(1, "doing", "正在生成交付内容")
@@ -612,12 +726,8 @@ class Worker:
                 issue["id"], ctx.model or "", ctx.prompt_template or "", "ok", len(output), elapsed_ms
             )
             self._log_execution_events(issue["id"], run_id, ctx, "ok", elapsed_ms, prompt_ver)
-            # OPT-5：执行后写三段式摘要（失败只告警、不阻断主流程）。
-            from .memory import build_summary
-
-            summary = build_summary(issue, output)
-            self.store.save_memory(issue["id"], summary["overview"], summary["steps"],
-                                   summary["todos"], memory_window)
+            # G21-3：摘要推迟到校验通过后写——避免把弃答错记成「已完成」。
+            # 下方各失败分支各自写带 status 的未交付摘要。
         except Exception as exc:  # noqa: BLE001
             elapsed_ms = int((time.monotonic() - started) * 1000)
             run_id = self.store.log_run(
@@ -625,15 +735,14 @@ class Worker:
                 elapsed_ms, error_kind=error_kind_of(exc),
             )
             self._log_execution_events(issue["id"], run_id, ctx, "error", elapsed_ms, prompt_ver, err=readable_error(exc))
-            # OPT-5：失败也留一条摘要，供下次重跑参考。
-            from .memory import build_summary
-
-            summary = build_summary(issue, "", error=readable_error(exc))
-            self.store.save_memory(issue["id"], summary["overview"], summary["steps"],
-                                   summary["todos"], memory_window)
+            # OPT-5：失败也留一条摘要，供下次重跑参考（error 优先于 status）。
+            self._save_run_memory(
+                issue["id"], issue, "", window=memory_window, error=readable_error(exc)
+            )
             progress.step(1, "fail")
             # REQ-5：失败评论不贴堆栈，只给用户能看懂的原因 + 下一步。
-            self.plane.add_comment(
+            # G21-4：同一失败根因反复出现时抑制新评论，只 patch 状态。
+            self._send_conclusion(
                 project["id"],
                 issue["id"],
                 conclusion_html(
@@ -668,7 +777,11 @@ class Worker:
                 # 能进到这里的工单必然已命中"显式不限制"授权，因此文案不索要格式细节。
                 log.warning("定向修正后仍是弃答，走弃答移交路径（不标完成）")
                 progress.step(1, "fail")
-                self.plane.add_comment(
+                self._save_run_memory(
+                    issue["id"], issue, output, window=memory_window,
+                    status="abstention_under_free_format",
+                )
+                self._send_conclusion(
                     project["id"],
                     issue["id"],
                     conclusion_html(
@@ -688,6 +801,10 @@ class Worker:
             )
             body_chars = len(re.sub(r"\s", "", body_text))
             log.warning("产出过短（%d 字），不标完成", body_chars)
+            # G21-3：弃答未交付，memory 不得写「已完成」，否则下一轮注入会强化弃答。
+            self._save_run_memory(
+                issue["id"], issue, output, window=memory_window, status="too_short"
+            )
             # TRUST-2：弃答渲染成移交，展示实际字数与门槛；不写失败/故障字样。
             # FIX-G18-4：工单已授权自由格式时，不再反向索要格式细节。
             # REQ-5：过短也只发一条评论（不再发「产出」+「不合格」两条）。
@@ -696,8 +813,9 @@ class Worker:
                 f"待核实：产出正文 {body_chars} 字，低于 20 字门槛（太短）。"
                 f"\n\n原产出：\n{output}",
                 _DEFAULT_SHORT_NEXT,
+                self.cfg,
             )
-            self.plane.add_comment(
+            self._send_conclusion(
                 project["id"],
                 issue["id"],
                 conclusion_html("需要你确认几点", handoff_body, handoff_next),
@@ -712,13 +830,18 @@ class Worker:
         if not reflection_ok:
             log.warning("修正循环后仍有问题，转移交路径（不标高完成）")
             progress.step(1, "fail")
+            # G21-3：二次校验仍失败同样未交付，不写「已完成」。
+            self._save_run_memory(
+                issue["id"], issue, output, window=memory_window,
+                status="verification_failed",
+            )
             # TRUST-2：重新 verify 最终产出，把具体 finding 交给用户核实，而非笼统描述。
             from .verifier import findings_to_handoff, verify_output
 
             handoff = findings_to_handoff(verify_output(issue, output))
             # FIX-G18-4：工单已授权自由格式时，移交文案不反向索要格式细节。
-            _, handoff_next = abstention_copy(issue, handoff, _DEFAULT_VERIFY_NEXT)
-            self.plane.add_comment(
+            _, handoff_next = abstention_copy(issue, handoff, _DEFAULT_VERIFY_NEXT, self.cfg)
+            self._send_conclusion(
                 project["id"],
                 issue["id"],
                 conclusion_html(
@@ -732,6 +855,8 @@ class Worker:
             raise SkipIssue("verification_failed", output[:200])
 
         progress.step(2, "done")
+        # G21-3：只有校验全部通过才写「已完成」摘要。
+        self._save_run_memory(issue["id"], issue, output, window=memory_window)
 
         # REQ-3：完成停在 Human Review，不由 agent 直接标 Done。
         # REQ-5：产出 + 收尾合并成一条结论评论。
@@ -744,17 +869,20 @@ class Worker:
             f"如需返工：改工单描述或把状态改回 {self.ready_state}，我会自动重跑一次。"
             + self._reversibility_note(ctx.runtime),
         )
-        fingerprint = hashlib.sha256(conclusion.encode("utf-8")).hexdigest()[:16]
+        fingerprint = conclusion_text_fingerprint(conclusion)
+        # G21-4：跨 run 同指纹重复 → 不再发新评论，但仍照常 patch 到 Human Review。
         # P2-1：正文前置隐藏指纹标记，flush 靠它识别"Plane 已收到但本地未标记"的评论。
         tagged = conclusion_marker(fingerprint) + conclusion
-        ops: list[tuple[str, str, dict, str]] = [
-            (
-                issue["id"],
-                "add_comment",
-                {"project_id": project["id"], "issue_id": issue["id"], "html": tagged},
-                f"{issue['id']}:add_comment:{fingerprint}",
+        ops: list[tuple[str, str, dict, str]] = []
+        if not self._repeat_conclusion(project["id"], issue["id"], conclusion):
+            ops.append(
+                (
+                    issue["id"],
+                    "add_comment",
+                    {"project_id": project["id"], "issue_id": issue["id"], "html": tagged},
+                    f"{issue['id']}:add_comment:{fingerprint}",
+                )
             )
-        ]
         if review:
             ops.append(
                 (
@@ -833,12 +961,7 @@ class Worker:
         # MEM-6：分诊也走本地模型保障。失败只记事件、跳过本轮分诊，不写任何 Plane 字段。
         triage_model = str(agent_cfg.get("triage_model") or self.cfg.get("llm", {}).get("default_model") or "")
         if self.cfg.get("executor") == "llm" and triage_model:
-            if not gateway.ensure_model(self.cfg, triage_model):
-                self.store.log_event(
-                    "model_load_failed",
-                    issue_id=issue["id"],
-                    payload={"path": "triage", "model": triage_model},
-                )
+            if not self._ensure_model("triage", triage_model, issue["id"]):
                 log.error("分诊模型 %s 加载失败，跳过本轮分诊", triage_model)
                 return
             self.store.mark_llm_activity()
@@ -1003,12 +1126,7 @@ class Worker:
         ]
         try:
             # MEM-6：回复评论路径补齐模型保障，避免空闲卸载后仍用未加载模型 chat。
-            if not gateway.ensure_model(self.cfg, model):
-                self.store.log_event(
-                    "model_load_failed",
-                    issue_id=issue["id"],
-                    payload={"path": "reply", "model": model},
-                )
+            if not self._ensure_model("reply", model, issue["id"]):
                 log.error("回复评论模型 %s 加载失败，本轮跳过回复", model)
                 return False
             self.store.mark_llm_activity()

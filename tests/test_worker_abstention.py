@@ -50,12 +50,16 @@ def _case(revised: str, expect: dict) -> dict:
 
 
 class TestEvalCaseCoverage(unittest.TestCase):
-    def test_eval_set_has_14_cases_with_013_014(self):
+    def test_eval_set_has_16_cases_with_growth18_and_growth21(self):
         cases = json.loads(CASES_PATH.read_text(encoding="utf-8"))
-        self.assertEqual(len(cases), 14)
+        self.assertEqual(len(cases), 16)
         ids = {c["id"] for c in cases}
+        # FIX-G18 两条保持通过
         self.assertIn("case-013", ids)
         self.assertIn("case-014", ids)
+        # GROWTH-21 两条新增
+        self.assertIn("case-015", ids)
+        self.assertIn("case-016", ids)
 
 
 class TestAbstentionCorrectionBeforeEarlyStop(unittest.TestCase):
@@ -110,6 +114,47 @@ class TestAbstentionCorrectionBeforeEarlyStop(unittest.TestCase):
         self.assertIn("未交付正文", body)
         self.assertIn("而不是格式细节", body)
         self.assertNotIn("请把要什么产物、什么格式", nxt)
+
+    def test_realtime_issue_uses_degradation_copy(self):
+        """G21-5：时效任务缺联网能力时不索要格式/素材，改说检索方案。"""
+        from plane_agent.core.config import _default_cfg
+
+        issue = {"description_stripped": "去看看今天AI有什么大事记，比如qwen4.0最新发布"}
+        body, nxt = abstention_copy(
+            issue,
+            "待核实：产出正文 0 字（太短）。\n\n原产出：\n待确认：请告诉我具体查什么",
+            "请把要什么产物、什么格式、可参考的素材写进描述",
+            _default_cfg(),
+        )
+        self.assertIn("未启用联网检索", body)
+        self.assertIn("调研", body)
+        self.assertNotIn("请把要什么产物、什么格式", nxt)
+        self.assertIn("改完会自动再试", nxt)
+
+    def test_realtime_copy_not_triggered_without_abstention(self):
+        """G21-5 非目标：正文问题不涉及待确认时，保持默认移交文案。"""
+        from plane_agent.core.config import _default_cfg
+
+        issue = {"description_stripped": "去看看今天AI有什么大事记"}
+        body, nxt = abstention_copy(
+            issue, "待核实：条数不足。", "请把要什么产物写清楚", _default_cfg()
+        )
+        self.assertEqual(body, "待核实：条数不足。")
+        self.assertEqual(nxt, "请把要什么产物写清楚")
+
+    def test_free_format_keeps_priority_over_realtime(self):
+        """FIX-G18 的 free_format 分支优先级高于 G21-5 的时效分支。"""
+        from plane_agent.core.config import _default_cfg
+
+        issue = {"description_stripped": "今天的大事记，ppt就行不限制风格"}
+        body, nxt = abstention_copy(
+            issue,
+            "待核实：产出正文 0 字。\n\n原产出：\n待确认：请补充",
+            "请把格式写清楚",
+            _default_cfg(),
+        )
+        self.assertIn("格式/风格不限", body)
+        self.assertNotIn("未启用联网检索", body)
 
 
 if __name__ == "__main__":

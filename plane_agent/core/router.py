@@ -2,15 +2,22 @@
 
 规则在 config.yaml 的 routes 里声明，顺序匹配第一条命中的。
 未命中任何规则 → 用 llm.default_model + prompts/default.md（无模板则用内置硬规则）。
+
+G21-1：标签都没命中时，再看描述是否含时效/事实信号词（今天/最新/股价…）。
+命中则补 enable_tools + research 模板，让无标签的时效工单也能联网查证；
+不改模型（仍用 llm.default_model），避免引入额外模型依赖。显式标签路由始终优先。
 """
 
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass
 from typing import Optional
 
 from ..executors.base import ExecutionContext
+from .config import DEFAULT_RESEARCH_FALLBACK_PATTERNS
+from .text import issue_to_text
 
 log = logging.getLogger("plane-agent")
 
@@ -64,8 +71,46 @@ def parse_routes(cfg: dict) -> list[Route]:
     return routes
 
 
-def resolve_context(issue: dict, cfg: dict, label_names: dict[str, str] | None = None) -> ExecutionContext:
-    """返回这条工单的执行上下文（模型 + prompt + 是否关思考）。"""
+def research_fallback_patterns(cfg: dict) -> list[str]:
+    """G21-1：读取时效兜底信号词；老配置缺键时用内置默认表。"""
+    raw = (cfg.get("agent") or {}).get("research_fallback_patterns")
+    if raw is None:
+        return list(DEFAULT_RESEARCH_FALLBACK_PATTERNS)
+    if isinstance(raw, str):
+        raw = [raw]
+    return [str(x).strip() for x in raw if str(x).strip()]
+
+
+def realtime_signal(issue: dict, cfg: dict) -> str:
+    """G21-1：返回工单描述命中的第一个时效信号词；未命中返回空串。
+
+    正则集中在这里定义、集中可测，不做语义分类/LLM 判别（8GB 本地模型
+    额外一次推理不划算且不可靠）。信号词本身来自配置，允许每个词是正则。
+    """
+    desc = issue_to_text(issue)
+    for pattern in research_fallback_patterns(cfg):
+        try:
+            hit = re.search(pattern, desc, re.I)
+        except re.error:  # 配置里写了非法正则 → 按字面量匹配，不让路由崩
+            hit = pattern in desc
+        if hit:
+            return pattern
+    return ""
+
+
+def resolve_context(
+    issue: dict,
+    cfg: dict,
+    label_names: dict[str, str] | None = None,
+    *,
+    store=None,
+    run_id: int | None = None,
+) -> ExecutionContext:
+    """返回这条工单的执行上下文（模型 + prompt + 是否关思考 + 是否挂工具）。
+
+    G21-1：显式标签路由优先；只有一条都没命中时，才做时效兜底。
+    store 非 None 时写一条 route_fallback 事件（payload 只记信号词，不记整段描述）。
+    """
     llm_cfg = cfg.get("llm", {})
     ctx = ExecutionContext(
         model=llm_cfg.get("default_model"),
@@ -75,6 +120,7 @@ def resolve_context(issue: dict, cfg: dict, label_names: dict[str, str] | None =
     )
 
     labels = {x.casefold() for x in issue_labels(issue, label_names)}
+    matched = False
     for route in parse_routes(cfg):
         if any(x.casefold() in labels for x in route.labels):
             if route.model:
@@ -90,5 +136,24 @@ def resolve_context(issue: dict, cfg: dict, label_names: dict[str, str] | None =
                 ctx.model,
                 ctx.prompt_template,
             )
+            matched = True
             break
+
+    if not matched:
+        signal = realtime_signal(issue, cfg)
+        if signal:
+            ctx.enable_tools = True
+            ctx.prompt_template = "research"
+            log.info(
+                "工单 %s 未命中标签路由，命中时效信号「%s」→ 兜底开启 tools + research 模板（model 不变）",
+                issue.get("name"), signal,
+            )
+            if store is not None:
+                store.log_event(
+                    "route_fallback",
+                    issue_id=str(issue.get("id") or ""),
+                    run_id=run_id,
+                    model=ctx.model or "",
+                    payload={"signal": signal, "prompt": "research", "enable_tools": True},
+                )
     return ctx

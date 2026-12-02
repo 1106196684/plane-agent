@@ -42,23 +42,38 @@ def compress_body(text: str, max_chars: int = MAX_INLINE) -> str:
 
 
 def build_summary(
-    issue: dict, output: str, *, error: str = "", max_chars: int = MAX_INLINE
+    issue: dict,
+    output: str,
+    *,
+    error: str = "",
+    status: str = "",
+    max_chars: int = MAX_INLINE,
 ) -> dict[str, str]:
-    """从工单 + 产出构造三段式摘要（确定性规则，不调模型）。"""
+    """从工单 + 产出构造三段式摘要（确定性规则，不调模型）。
+
+    G21-3：status 非空表示本轮未交付（too_short / abstention / verification_failed…），
+    overview 写「未交付（原因）」而非「已完成」，避免把弃答错记为已完成并在下一轮
+    memory_prompt_block 注入后强化模型的弃答倾向。error 优先于 status。
+    """
     body = compress_body(issue_to_text(issue), max_chars)
     # overview：标题 + 描述首段（压缩后）+ 结果状态
     first = body.split("\n\n", 1)[0][:200]
-    status = "失败：" + error[:120] if error else "已完成"
-    overview = f"{issue.get('name', '')} · {status}。要点：{first}"
+    if error:
+        result = "失败：" + error[:120]
+    elif status:
+        result = "未交付（" + status[:80] + "）"
+    else:
+        result = "已完成"
+    overview = f"{issue.get('name', '')} · {result}。要点：{first}"
     # steps：从产出的列表行抽取（限 10 条）
     steps_lines = [
         ln.strip() for ln in output.splitlines()
         if re.match(r"^\s*(?:[-*]|\d+[.、)])\s+", ln.strip())
     ][:10]
     steps = "\n".join(s[:160] for s in steps_lines) or output[:300]
-    # todos：待确认行 + 未决占位
+    # G21-3：待确认/待定/TODO 行只留 80 字摘要，不再把整段弃答原样注入下一轮。
     todos_lines = [
-        ln.strip() for ln in output.splitlines()
+        ln.strip()[:80] for ln in output.splitlines()
         if "待确认" in ln or "待定" in ln or "TODO" in ln
     ][:5]
     return {

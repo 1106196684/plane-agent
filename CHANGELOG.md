@@ -1,5 +1,36 @@
 # 变更说明
 
+## v0.6.5-alpha · 2026-12-02 · MEM 验收遗留项收尾：model_load 事件与 resources.enabled 清理
+
+MEM-1~8 验收意见（只读核对）判定主体通过、11/12 验收标准满足、无阻断项。本轮只处理其中两项非阻断建议，不改闸门判定、卸载语义与 FIX-G18 / G21 行为。
+
+- **补 `model_load` 成功事件写入**：`worker.py` 新增 `_ensure_model(path, model, issue_id)` 统一入口，调用 `gateway.ensure_model` 后按结果写 `model_load` / `model_load_failed` 事件，payload 仅含 path 与 model。reflection / handle / triage / reply 四条路径全部改走该入口；triage / reply 原有重复的失败事件写入删除，reflection 的 verify 事件与 handle「加载失败仍尝试执行」语义保持不变。`trace` 现可完整显示 `resource_defer` / `model_load` / `model_unload` / `model_load_failed` 四类事件。新增 `tests/test_model_load_event.py`（成功/失败事件、payload 无凭据、四路径回归），扩充 `test_cli_observability.py` 的 trace 断言。
+- **删除冗余 `resources.enabled`**：验收意见指出采样不受该键控制，闸门总开关实际由 `agent.resource_gate.enabled` 承担。从 `config.py` 默认配置与 `config.example.yaml` 删除该键，并在 yaml 注释明确「采样始终可用，是否生效由 agent.resource_gate.enabled 控制」；`test_config_defaults.py` 断言改为不含该键。旧 `config.json` 即使残留该键也不再被消费，行为不变；本轮未读取或修改真实配置。
+- **验证**：compileall OK、233 项 unittest（GROWTH-21 的 229 + 本轮 4）、16/16 评测、`check_prompt.py` OK。未改 FIX-G18 / G21 判定、未触碰 Plane 状态机、未提交 git、未回显密钥。
+
+## v0.6.4-alpha · 2026-12-02 · 时效工单路由、诚实降级与重复评论收敛（GROWTH-21 / G21-1~5）
+
+来源 case：Plane `GROWTH` #21「去看看今天AI有什么大事记」——无标签工单落入默认路由，`enable_tools=False`，代码模型无实时知识，产出纯「待确认」被 `too_short` 拦下，四条 run 发出逐字相同的弃答评论，memory 又错记为「已完成」。本轮只修路由、工具、降级文案、memory 状态与跨 run 评论抑制，不触碰 FIX-G18 判定逻辑、不改 Plane 状态机、不自动打标签、不生成二进制交付物。五项各自独立落地，便于逐项回滚。
+
+- **开工基线（以代码为准）**：HEAD `1bc4313`，工作区干净、`origin/main` 一致；compileall OK、202 项 unittest、14/14 评测。清单第 6 节观察到的 `gateway.py` 未提交改动与 MEM 线落后提交，在本会话开工时已全部由 `2de9f32`/`820a4ee`/`db71216`/`1bc4313` 四批落地，故以干净基线开工，未覆盖任何并行任务线。
+- **G21-1｜时效工单兜底路由**：`core/router.py` 新增 `research_fallback_patterns(cfg)` 与 `realtime_signal(issue, cfg)`；`resolve_context()` 增加可选 `store`/`run_id`，在「未命中任何显式标签路由 且 描述命中时效信号词」时置 `ctx.enable_tools=True`、`ctx.prompt_template="research"`，**不改模型**（仍用 `llm.default_model`，避免 8GB 单卡额外加载）。显式标签路由优先，命中即 `break`，兜底不生效。命中写 `log.info` 与 `route_fallback` 事件，payload 只记信号词类别不记整段描述。默认词表在 `core/config.py` 顶层 `DEFAULT_RESEARCH_FALLBACK_PATTERNS` 单一定义，`agent.research_fallback_patterns` 可覆盖（空列表关闭、非法正则按字面量匹配），`config.example.yaml` 同步。
+- **G21-2｜default prompt 时效降级规则**：`llm.py::DEFAULT_SYSTEM` 与 `prompts/default.md` 同步新增规则 9——无联网工具或检索结果时，对今天/最新/实时事件不得凭记忆编造、不得用「待确认」反问补充事实，须给出有正文的诚实降级并列出需检索的具体关键词。两处严格逐行一致（含空行）；注释块「设计要点」同步补一条。规则 9 与 FIX-G18 规则 7 兼容，不削弱 free_format 分支。
+- **G21-3｜memory 不再把弃答记为已完成**：`core/memory.py::build_summary()` 增加 `status` 参数，`error` 优先、`status` 次之，未交付时 overview 写「· 未交付（原因）」；`todos` 中待确认/待定/TODO 行截断到 80 字，避免整段弃答在下一轮 `memory_prompt_block()` 注入后强化弃答倾向。`worker.py` 新增 `_save_run_memory()`，并把摘要写入时机从「executor 返回后」推迟到「verifier 全部通过后」；`too_short` / `abstention_under_free_format` / `verification_failed` 三条未交付出口与 executor 异常出口分别写带标记的摘要，未交付时另写 `memory` 事件（payload 带 `status`/`delivered`）。正常成功仍写「已完成」。
+- **G21-4｜跨 run 重复结论评论抑制**：`worker.py` 新增 `conclusion_text_fingerprint()`，与 P2-1 的 `conclusion_marker()`/`conclusion_fingerprint()` 共用 `sha256[:16]` 口径，不另造轮子。`_repeat_conclusion()` 扫描同一 issue 最近 N 条带隐藏指纹的结论评论，核心文本相同即抑制本次新评论并写 `repeat_comment` 事件；`_send_conclusion()` 统一失败路径直发。成功 outbox 路径在入队前做同一判定，抑制时跳过 `add_comment` 但仍 patch `Human Review`。窗口 `agent.repeat_comment_window` 默认 3，0 关闭；评论扫描失败 fail-open（照常发送）。不删除历史评论。评测夹具显式设 0，保持既有 case 评论数口径不变。
+- **G21-5｜时效任务移交文案对齐真实根因**：`abstention_copy()` 增加可选 `cfg` 与 `realtime_signal` 分支，优先级为 `free_format`（FIX-G18）> `realtime`（G21-5）> 默认。命中「待确认 + 时效信号」时改为「需要联网核实实时信息但未启用检索，未交付正文；可打「调研」标签重跑或确认检索密钥」，不再索要格式/素材。worker 两处调用（过短、校验失败）传入 `self.cfg`。FIX-G18 的 free_format 文案与 case-013/014 保持原样。
+- **测试与验收**：`eval_cases.json` 14 → **16**（case-015 无标签时效 desc + 诚实降级正文 + `route_fallback`/`tool_call` 断言；case-016 显式「代码」标签不被兜底改写）；`eval_agent.py` 扩展 `labels`、`tool_name` fixture、`resolve_context` spy 与 `route_enable_tools`/`route_prompt_template`/`route_fallback_count`/`tool_call_count`/`memory_overview` 观测量。新增 `tests/test_router_fallback.py`、`tests/test_memory_status.py`、`tests/test_repeat_comment.py`，扩充 `test_default_prompt_sync.py` / `test_config_defaults.py` / `test_worker_abstention.py`。最终 compileall OK、**229 项** unittest 全过、**16/16** 评测、`check_prompt.py` 通过；66 个追踪文件凭证与隐私模式扫描零命中；`config.json`、`state/` 全程未 add / commit / push。
+- **差异记录（以代码为准）**：清单 5.1 说 case-015 的 `executor_output` 为原弃答文本且期望 `tool_call(web_search)`；实现中 `tool_call` 由 fixture 按 `ctx.enable_tools` 记事件（路由没开工具就没有事件），`executor_output` 改为有正文的诚实降级，以直接验证「拿到工具 + 无结果时给正文降级」两个验收点，原弃答场景由 `test_worker_abstention.py` 的 G21-5 文案分支测试覆盖。清单 4.4 允许 G21-4 列为下一批，本轮一并落地。清单 5.5 的真实模型人工验证（GROWTH-21 重置跑一轮）未在本会话执行，需真实 LM Studio + Plane 环境按步骤走一遍。
+
+### Prompt 变更记录（本轮）
+
+| 版本（短 hash） | 模板 | 行为意图 | 评测结果 |
+|---|---|---|---|
+| `dc04696d` | default | 新增规则 9：时效/事实问题无联网工具或检索结果时给有正文的诚实降级，禁止纯待确认反问（替换 `c49a6c26`） | 16/16 passed、229 项 unittest、`check_prompt.py` OK |
+
+`code` / `research` 两个模板本轮未改，版本仍为 `07f117df` / `17c68035`。`DEFAULT_SYSTEM` 与 `default.md` 严格逐行一致由 `test_default_prompt_sync` 与 `test_prompt_hygiene` 双重锁定。
+
+> 人工验证清单（未在本会话执行，需真实模型一轮）：把 GROWTH-21 保留原描述与无标签状态，重置到 `Ready for AI`，跑一轮 worker；预期事件日志出现 `route_fallback` 与 `tool_call(web_search)`，结论含带来源的今日 AI 大事记，状态进 `Human Review`，结论评论只有 1 条，memory overview 为「已完成」且基于真实检索结果。若未配检索密钥，预期仍给出含「当前无法核实实时信息」和检索关键词的正文，不再出现纯弃答。
+
 ## v0.6.3-alpha · 2026-12-02 · 模型空闲卸载与内存感知调度（MEM-1~8）
 
 目标：同一台 PC 同时承担游戏/高内存任务与 agent 执行时，降低本地模型对显存/内存的长期占用；资源不足时延后新任务，恢复后再继续。四批各自独立提交。

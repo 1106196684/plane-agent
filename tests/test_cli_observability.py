@@ -85,6 +85,7 @@ class TestTraceResourceEvents(unittest.TestCase):
         self.addCleanup(store.close)
         store.log_event("resource_defer", payload={"reason": "vram_low"})
         store.log_event("model_unload", payload={"trigger": "idle", "models": ["m1"]})
+        store.log_event("model_load", payload={"path": "reply", "model": "m2"})
         with patch("plane_agent.cli._data_dir", return_value=Path(d)), \
              patch("plane_agent.cli.StateStore", return_value=store):
             import io
@@ -95,6 +96,8 @@ class TestTraceResourceEvents(unittest.TestCase):
         out = buf.getvalue()
         self.assertIn("resource_defer", out)
         self.assertIn("model_unload", out)
+        self.assertIn("model_load ", out)
+        self.assertIn("m2", out)
         self.assertIn("vram_low", out)
 
 

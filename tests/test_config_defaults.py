@@ -15,11 +15,12 @@ class TestConfigDefaults(unittest.TestCase):
     def test_resource_keys_present(self):
         cfg = _default_cfg()
         self.assertEqual(cfg["resources"], {
-            "enabled": True,
             "gpu_index": 0,
             "nvidia_smi_bin": "",
             "nvidia_smi_timeout_seconds": 5,
         })
+        # 冗余键已删：闸门总开关只由 agent.resource_gate.enabled 承担。
+        self.assertNotIn("enabled", cfg["resources"])
 
     def test_gate_defaults(self):
         gate = _default_cfg()["agent"]["resource_gate"]
@@ -51,6 +52,21 @@ class TestConfigDefaults(unittest.TestCase):
             "unload_others_before_load: false", "extra_agent_models: []", "idle_unload:",
             "idle_seconds: 300", "unload_on_busy: true", "ttl_seconds: 900",
             "resources:", "gpu_index: 0", "nvidia_smi_bin:", "nvidia_smi_timeout_seconds: 5",
+        ):
+            self.assertIn(token, text, f"config.example.yaml 缺键: {token}")
+
+    def test_g21_defaults(self):
+        cfg = _default_cfg()
+        patterns = cfg["agent"]["research_fallback_patterns"]
+        self.assertIn("今天", patterns)
+        self.assertIn("最新", patterns)
+        self.assertIn("股价", patterns)
+        self.assertEqual(cfg["agent"]["repeat_comment_window"], 3)
+
+    def test_example_yaml_has_g21_keys(self):
+        text = (ROOT / "config.example.yaml").read_text(encoding="utf-8")
+        for token in (
+            "research_fallback_patterns:", "repeat_comment_window: 3",
         ):
             self.assertIn(token, text, f"config.example.yaml 缺键: {token}")
 
