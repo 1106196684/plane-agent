@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 import subprocess
 from pathlib import Path
 from typing import Optional
@@ -60,11 +61,135 @@ def model_loaded(lms: Path, model: str) -> bool:
 
 
 def unload_all(lms: Path) -> None:
-    """卸载所有已加载模型，释放显存。"""
+    """卸载所有已加载模型，释放显存。
+
+    仅用于显式手动全量卸载（CLI `unload --all --yes`）或显式开启
+    `local_model.unload_others_before_load`；idle/busy 路径一律走
+    `unload_agent_models`，不得调用本函数。
+    """
     try:
         _lms_run(lms, ["unload", "--all"], timeout=120)
     except Exception as exc:  # noqa: BLE001
         log.warning("lms unload --all 失败: %s", exc)
+
+
+def agent_model_ids(cfg: dict) -> list[str]:
+    """返回 plane-agent 可能加载的模型 ID 集合（去重、保序）。
+
+    来源：llm.default_model / agent.triage_model / routes[].model /
+    local_model.extra_agent_models。空值忽略。
+    """
+    ids: list[str] = []
+
+    def add(value: object) -> None:
+        name = str(value or "").strip()
+        if name and name not in ids:
+            ids.append(name)
+
+    add(cfg.get("llm", {}).get("default_model"))
+    add(cfg.get("agent", {}).get("triage_model"))
+    for route in cfg.get("routes", []) or []:
+        if isinstance(route, dict):
+            add(route.get("model"))
+    extra = cfg.get("local_model", {}).get("extra_agent_models", []) or []
+    if isinstance(extra, list):
+        for name in extra:
+            add(name)
+    return ids
+
+
+# lms ps 表格边框/表头行，解析时跳过；identifier 允许字母数字与 . _ / - : 。
+_PS_BORDER_RE = re.compile(r"^\s*[╭╰┌└├┼┤╮╯│┬┴┼+\-=]+")
+_PS_TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/\-:]*")
+_PS_SIZE_RE = re.compile(r"^\d+(?:\.\d+)?\s*[KMGT]i?B?$", re.I)
+_PS_NOISE = {
+    "MODEL", "STATE", "STATUS", "SIZE", "PID", "KEY", "ID", "IDENTIFIER",
+    "LOADED", "RUNNING", "MODELID", "CONTEXT",
+}
+
+
+def _parse_loaded_identifiers(stdout: str) -> list[str]:
+    """从 lms ps 输出中抽取已加载模型 identifier（去重保序）。
+
+    按 token 排除表头/状态/尺寸字段，而非整行前缀判断——后者会把 `model-a`
+    这类以 model 开头的合法 identifier 误判成表头。无法解析时返回空列表，
+    定向卸载走 no-op，绝不 fallback 到 unload --all。
+    """
+    found: list[str] = []
+    for raw in (stdout or "").splitlines():
+        line = raw.strip()
+        if not line or _PS_BORDER_RE.match(line):
+            continue
+        for token in _PS_TOKEN_RE.findall(line):
+            if token.upper() in _PS_NOISE:
+                continue
+            if len(token) < 4 or token.isdigit() or _PS_SIZE_RE.match(token):
+                continue
+            if token not in found:
+                found.append(token)
+    return found
+
+
+def _match_agent_model(identifier: str, agent_ids: list[str]) -> str:
+    """返回匹配类型 exact / partial / ''（未命中）。
+
+    partial 要求配置名作为完整 segment 出现在 identifier 中（前后是边界字符），
+    且配置名至少 6 字符，避免 `qwen` 这类短前缀误伤用户手动加载的模型。
+    """
+    if identifier in agent_ids:
+        return "exact"
+    for name in agent_ids:
+        if len(name) < 6:
+            continue
+        pattern = r"(?:^|[/:\-])" + re.escape(name) + r"(?:$|[/:\-])"
+        if re.search(pattern, identifier, re.I):
+            return "partial"
+    return ""
+
+
+def unload_agent_models(cfg: dict, keep: str | None = None) -> list[str]:
+    """只卸载 lms ps 中可见且属于 agent-owned 集合的模型。
+
+    keep 非空时跳过该模型（及其 partial 命中）。返回实际尝试卸载的 identifier。
+    lms ps 失败或格式无法解析时返回 []，不抛异常、不 fallback 到 unload --all。
+    """
+    lm_cfg = cfg.get("local_model", {})
+    if not lm_cfg.get("enabled", True):
+        return []
+    lms = find_lms(cfg)
+    if lms is None:
+        log.info("未找到 lms，跳过定向卸载")
+        return []
+    agent_ids = agent_model_ids(cfg)
+    if not agent_ids:
+        return []
+
+    try:
+        proc = _lms_run(lms, ["ps"], timeout=60)
+        if proc.returncode != 0:
+            raise RuntimeError(f"exit={proc.returncode}")
+        loaded = _parse_loaded_identifiers(proc.stdout or "")
+    except Exception as exc:  # noqa: BLE001
+        log.warning("lms ps 失败，定向卸载 no-op（不执行 unload --all）: %s", type(exc).__name__)
+        return []
+
+    attempted: list[str] = []
+    for identifier in loaded:
+        match = _match_agent_model(identifier, agent_ids)
+        if not match:
+            continue
+        if keep and (identifier == keep or _match_agent_model(identifier, [keep])):
+            continue
+        try:
+            result = _lms_run(lms, ["unload", identifier], timeout=120)
+            if result.returncode == 0:
+                attempted.append(identifier)
+                log.info("定向卸载 %s (match=%s)", identifier, match)
+            else:
+                log.warning("卸载 %s 失败 (exit=%d)", identifier, result.returncode)
+        except Exception as exc:  # noqa: BLE001
+            log.warning("卸载 %s 异常: %s", identifier, type(exc).__name__)
+    return attempted
 
 
 def ensure_model(cfg: dict, model: str) -> bool:
@@ -83,12 +208,16 @@ def ensure_model(cfg: dict, model: str) -> bool:
     if model_loaded(lms, model):
         return True
 
-    # 目标模型未加载 → 先卸载所有其它模型，再加载目标，保证单模型驻留
-    unload_all(lms)
+    # 目标模型未加载 → 先卸载旧模型，再加载目标，保证单模型驻留。
+    # MEM-4：默认只卸载 agent 自己加载的模型；显式开启开关才保留旧的全量卸载语义。
+    if lm_cfg.get("unload_others_before_load", False):
+        unload_all(lms)
+    else:
+        unload_agent_models(cfg, keep=model)
 
     context = int(lm_cfg.get("context_length", 8192))
     parallel = int(lm_cfg.get("parallel", 1))
-    ttl = int(lm_cfg.get("ttl_seconds", 28800))
+    ttl = int(lm_cfg.get("ttl_seconds", 900))
     gpu = lm_cfg.get("gpu", "max")
     log.info("model %s 未加载，先卸载旧模型再 lms load (--gpu %s --parallel %d --ttl %d)", model, gpu, parallel, ttl)
     try:
