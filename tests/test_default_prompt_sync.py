@@ -1,6 +1,6 @@
 """FIX-G18-1 / FIX-G18-6 回归测试：默认 prompt 的「显式不限制」规则。
 
-GROWTH-18：工单已写「ppt就行不限制风格」时，模型仍要求补充格式细节并弃答。
+ISSUE-18：工单已写「ppt就行不限制风格」时，模型仍要求补充格式细节并弃答。
 本测试锁定 default.md 与 DEFAULT_SYSTEM 两处同步、且不被后续改动删掉。
 
 跑法：python -m unittest tests.test_default_prompt_sync -v

@@ -1,6 +1,6 @@
 """FIX-G18-2 / FIX-G18-6 回归测试：显式授权下的弃答 finding。
 
-GROWTH-18：工单写「ppt就行不限制风格」，模型却回「请确认格式细节」。
+ISSUE-18：工单写「ppt就行不限制风格」，模型却回「请确认格式细节」。
 verify_output 必须给出 forbidden_clarification，且只在该特定组合下给出，
 不能误伤普通缺信息工单或"完整正文 + 待确认附注"。
 

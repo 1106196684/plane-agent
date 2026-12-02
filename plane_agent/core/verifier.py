@@ -48,7 +48,7 @@ _META_PATTERNS = [
 ]
 # 未解决占位：待确认/待定后面没跟实质内容，或空模板
 _PLACEHOLDER_RE = re.compile(r"(待确认|待定|TODO|TBD)\s*[:：]?\s*$", re.M | re.I)
-# GROWTH-18：工单显式授权"格式/风格由你决定"的措辞
+# ISSUE-18：工单显式授权"格式/风格由你决定"的措辞
 _NO_FORMAT_LIMIT_RE = re.compile(
     r"(不限制格式|格式不限|不限制风格|风格不限|就行|自行决定|你定|按你习惯|随便)",
     re.I,
@@ -69,7 +69,7 @@ def _description(issue: dict) -> str:
 
 
 def issue_allows_free_format(issue: dict) -> bool:
-    """GROWTH-18：工单描述是否显式授权"格式/风格由你决定"。
+    """ISSUE-18：工单描述是否显式授权"格式/风格由你决定"。
 
     供 verify_output 与 worker 的移交文案分支共用同一正则，避免两处判定漂移。
     """
@@ -77,7 +77,7 @@ def issue_allows_free_format(issue: dict) -> bool:
 
 
 def _is_pure_abstention(text: str) -> bool:
-    """GROWTH-18：产出是否只是澄清/弃答，没有交付正文。
+    """ISSUE-18：产出是否只是澄清/弃答，没有交付正文。
 
     判据（与 verify_output 的 too_short 口径一致，但更严）：
     1) 去掉所有以「待确认」开头的行后，正文不足 20 字；或
@@ -162,7 +162,7 @@ def verify_output(issue: dict, output: str) -> list[Finding]:
             f"占位 {len(placeholders)} 处未填内容，期望写明缺什么",
         ))
 
-    # 6) GROWTH-18：工单已授权自由决定格式/风格，产出却仍是纯弃答。
+    # 6) ISSUE-18：工单已授权自由决定格式/风格，产出却仍是纯弃答。
     #    两个条件必须同时满足，避免把"普通缺信息工单"或"完整正文+待确认附注"误判。
     if issue_allows_free_format(issue) and _is_pure_abstention(text):
         findings.append(Finding(
@@ -181,7 +181,7 @@ def findings_to_feedback(findings: list[Finding]) -> str:
     ]
     for i, f in enumerate(findings, 1):
         lines.append(f"{i}. [{f.code}] {f.detail}（{f.evidence}）")
-    # GROWTH-18：弃答类 finding 给一条定向的"直接交付"指令，
+    # ISSUE-18：弃答类 finding 给一条定向的"直接交付"指令，
     # 否则修正轮可能只在原弃答文本上改措辞，仍然不产出正文。
     if any(f.code == "forbidden_clarification" for f in findings):
         lines.append(

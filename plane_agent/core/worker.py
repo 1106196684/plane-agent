@@ -642,7 +642,7 @@ class Worker:
 
         # FIX-G18-3：显式授权"格式/风格由你决定"的工单若被模型弃答，
         # 先给一次 verifier-grounded 定向修正机会，否则下面的 result_problem
-        # 会把纯弃答判成 too_short 直接早停，修正轮永远没机会介入（GROWTH-18 根因）。
+        # 会把纯弃答判成 too_short 直接早停，修正轮永远没机会介入（ISSUE-18 根因）。
         # 其他 finding 不在此提前处理；修正成功后仍会重新执行 result_problem 守卫。
         from .verifier import verify_output as _verify_output
 
