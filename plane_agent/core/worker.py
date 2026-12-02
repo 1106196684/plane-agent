@@ -25,7 +25,7 @@ from ..adapter.plane import PlaneClient, PlaneError
 from ..executors import get_executor
 from ..executors.base import ExecutionContext
 from ..models import gateway
-from . import notify, router
+from . import notify, resources, router
 from .state import StateStore
 from .text import (
     comment_plain,
@@ -395,6 +395,8 @@ class Worker:
         self.verify_state_after_write = bool(self.agent_cfg.get("verify_state_after_write", True))
         # OPT-3 语义级熔断：状态不符累计到这个次数转 needs_human，停止自动重试。
         self.max_state_mismatches = max(1, int(self.agent_cfg.get("max_state_mismatches", 2)))
+        # MEM-3：资源闸门配置；整轮准入在 run_once 的 flush_outbox 之后判定。
+        self.resource_gate_cfg = self.agent_cfg.get("resource_gate") or {}
 
     def _reversibility_note(self, runtime: dict | None) -> str:
         """TRUST-3：按本次 run 实际调用过的写工具给出可撤销性提示；无记录则不输出。"""
@@ -490,6 +492,12 @@ class Worker:
             )},
         ]
         try:
+            # MEM-6：修正轮也走本地模型保障；失败不留半截产出，交回调用方走失败路径。
+            if self.cfg.get("executor") == "llm" and not gateway.ensure_model(self.cfg, model):
+                log.error("修正轮模型 %s 加载失败，放弃修正", model)
+                log_verify(["model_load_failed"], "reflection_model_load_failed", abstained=True)
+                return output, False
+            self.store.mark_llm_activity()
             data = providers.chat(
                 base, api_key, model, messages,
                 max_tokens=budget, temperature=0.1, enable_thinking=False,
@@ -595,6 +603,9 @@ class Worker:
         ctx.runtime["store"] = self.store
         run_id: int | None = None
         try:
+            # MEM-5：LLM 活动打点；空闲卸载以最后一次调用时间为准，长任务不误卸载。
+            if self.cfg.get("executor") == "llm":
+                self.store.mark_llm_activity()
             output = executor.run(issue, ctx)
             elapsed_ms = int((time.monotonic() - started) * 1000)
             run_id = self.store.log_run(
@@ -819,6 +830,19 @@ class Worker:
         label_id_set = {lb["id"] for lb in label_ids}
         all_issues = self.plane.issues(project["id"])
 
+        # MEM-6：分诊也走本地模型保障。失败只记事件、跳过本轮分诊，不写任何 Plane 字段。
+        triage_model = str(agent_cfg.get("triage_model") or self.cfg.get("llm", {}).get("default_model") or "")
+        if self.cfg.get("executor") == "llm" and triage_model:
+            if not gateway.ensure_model(self.cfg, triage_model):
+                self.store.log_event(
+                    "model_load_failed",
+                    issue_id=issue["id"],
+                    payload={"path": "triage", "model": triage_model},
+                )
+                log.error("分诊模型 %s 加载失败，跳过本轮分诊", triage_model)
+                return
+            self.store.mark_llm_activity()
+
         result = triage_mod.triage_issue(issue, all_issues, self.cfg, label_names=label_names)
 
         if not result["ok"]:
@@ -978,6 +1002,16 @@ class Worker:
             },
         ]
         try:
+            # MEM-6：回复评论路径补齐模型保障，避免空闲卸载后仍用未加载模型 chat。
+            if not gateway.ensure_model(self.cfg, model):
+                self.store.log_event(
+                    "model_load_failed",
+                    issue_id=issue["id"],
+                    payload={"path": "reply", "model": model},
+                )
+                log.error("回复评论模型 %s 加载失败，本轮跳过回复", model)
+                return False
+            self.store.mark_llm_activity()
             data = providers.chat(
                 llm_cfg.get("base_url", "http://127.0.0.1:1234/v1"),
                 llm_cfg.get("api_key", "lm-studio"),
@@ -1108,10 +1142,90 @@ class Worker:
 
     # ---- 一轮 ----
 
+    # ---- 资源准入与空闲卸载（MEM-3 / MEM-5）----
+
+    def _resource_gate_allows(self) -> bool:
+        """整轮准入判定。返回 False 时不领工单、不加载模型、不改状态、不评论。"""
+        if not self.resource_gate_cfg.get("enabled", True):
+            return True
+        snapshot = resources.take_snapshot(self.cfg)
+        state = resources.gate_state_from_json(self.store.meta_get("resource_gate_state"))
+        now = time.time()
+        decision, new_state = resources.evaluate_gate(
+            snapshot, self.cfg, state=state, now=now
+        )
+        if decision.allowed:
+            # 放行时清 deferred_at（MEM-2 规则 4），保留 first_free_at 以维持持续判定。
+            self.store.meta_set(
+                "resource_gate_state",
+                resources.gate_state_to_json(resources.GateState(new_state.first_free_at, None)),
+            )
+            return True
+
+
+        # 拒绝：cooldown 限流写事件，避免每 15 秒刷屏。
+        if resources.should_log_defer(state, self.cfg, now):
+            self.store.log_event(
+                "resource_defer",
+                payload={
+                    "ram_free_mb": snapshot.ram_free_mb,
+                    "ram_total_mb": snapshot.ram_total_mb,
+                    "vram_free_mb": snapshot.vram_free_mb,
+                    "vram_total_mb": snapshot.vram_total_mb,
+                    "reason": decision.reason,
+                    "allowed": False,
+                },
+            )
+            new_state = resources.mark_defer_logged(new_state, now)
+        self.store.meta_set("resource_gate_state", resources.gate_state_to_json(new_state))
+        log.info("资源闸门拒绝本轮: %s（RAM %sMB / VRAM %sMB）", decision.reason,
+                 snapshot.ram_free_mb, snapshot.vram_free_mb)
+
+        # 资源紧张时主动释放 agent 模型，给游戏/高内存任务让路。
+        lm = self.cfg.get("local_model", {})
+        if lm.get("idle_unload", {}).get("unload_on_busy", True):
+            unloaded = gateway.unload_agent_models(self.cfg)
+            if unloaded:
+                self.store.log_event(
+                    "model_unload",
+                    payload={"trigger": "busy", "models": unloaded},
+                )
+        return False
+
+    def _maybe_idle_unload(self, *, has_work: bool = False) -> None:
+        """无可执行任务且 LLM 闲置超阈值时，主动卸载 agent-owned 模型。"""
+        lm = self.cfg.get("local_model", {})
+        idle = lm.get("idle_unload") or {}
+        if (
+            self.cfg.get("executor") != "llm"
+            or not lm.get("enabled", True)
+            or not idle.get("enabled", True)
+            or has_work
+        ):
+            return
+        if not gateway.is_local_endpoint(str(self.cfg.get("llm", {}).get("base_url", ""))):
+            return
+        last = self.store.last_llm_activity_at()
+        if last is None:
+            return
+        idle_seconds = int(idle.get("idle_seconds", 300))
+        if time.time() - last < idle_seconds:
+            return
+        unloaded = gateway.unload_agent_models(self.cfg)
+        if unloaded:
+            self.store.log_event(
+                "model_unload",
+                payload={"trigger": "idle", "models": unloaded, "idle_seconds": idle_seconds},
+            )
+
     def run_once(self) -> int:
         # 每轮先补发上一轮崩溃遗留的 outbox（ADV-1：断电不丢不重）。
+        # outbox 是 Plane 写操作，与本地 LLM 资源无关，不受资源闸门阻塞。
         self.flush_outbox()
+        if not self._resource_gate_allows():
+            return 0
         handled = 0
+        has_work = False  # MEM-5：本轮是否有可领取/活跃工单，决定空闲卸载是否放行
         for project in self.plane.projects(self.agent_cfg.get("project_ids")):
             states = self.plane.states(project["id"])
             group_by_state = _state_map(states)
@@ -1162,6 +1276,7 @@ class Worker:
                 if not self.require_ready_gate and state_name_cf == self.review_state.casefold():
                     in_developing = False
                 if in_developing:
+                    has_work = True
                     if self.lease_expired(issue):
                         self.recover_lease(project, issue, states)
                     continue
@@ -1188,7 +1303,9 @@ class Worker:
                 if not self.require_ready_gate and state_group not in {"backlog", "unstarted"}:
                     continue
 
-                # 到这里是可领取工单。本地 done 仅用作「用户没改过的需求不重复跑」去重；
+                # 到这里是可领取工单（含已 done 的），空闲卸载必须让路。
+                has_work = True
+                # 本地 done 仅用作「用户没改过的需求不重复跑」去重；
                 # 用户改了描述/状态（updated_at 漂移）就清掉标记重跑。
                 if entry and entry["done"]:
                     seen = entry["seen_updated_at"]
@@ -1242,4 +1359,6 @@ class Worker:
                             handled += 1
                     except Exception as exc:  # noqa: BLE001
                         log.warning("回复评论失败: %s", exc)
+        # MEM-5：本轮无活跃/可领取工单且 LLM 长期闲置 → 主动卸载 agent 模型。
+        self._maybe_idle_unload(has_work=has_work)
         return handled

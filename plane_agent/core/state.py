@@ -10,6 +10,7 @@ import contextlib
 import json
 import sqlite3
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -73,6 +74,11 @@ CREATE TABLE IF NOT EXISTS memory (
     created_at  TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_memory_issue ON memory(issue_id);
+CREATE TABLE IF NOT EXISTS meta (
+    key         TEXT PRIMARY KEY,
+    value       TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
 """
 
 
@@ -405,6 +411,33 @@ class StateStore:
         cur = self._conn.execute("SELECT * FROM runs ORDER BY id DESC LIMIT ?", (limit,))
         cols = [c[0] for c in cur.description]
         return [dict(zip(cols, r)) for r in cur.fetchall()]
+
+    # ---- meta（MEM-5）：闸门跨轮状态 + LLM 活动时间 ----
+
+    def meta_get(self, key: str, default: str | None = None) -> str | None:
+        row = self._conn.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+        return row[0] if row else default
+
+    def meta_set(self, key: str, value: str) -> None:
+        with self._write_tx():
+            self._conn.execute(
+                "INSERT INTO meta (key, value, updated_at) VALUES (?, ?, datetime('now')) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                (key, str(value)[:2000]),
+            )
+
+    def mark_llm_activity(self) -> None:
+        """打点最后一次 LLM 调用时间（秒级 epoch），供空闲卸载判定。"""
+        self.meta_set("last_llm_activity_at", f"{time.time():.3f}")
+
+    def last_llm_activity_at(self) -> float | None:
+        raw = self.meta_get("last_llm_activity_at")
+        if not raw:
+            return None
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            return None
 
     # ---- replies ----
 

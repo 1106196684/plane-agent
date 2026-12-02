@@ -107,6 +107,8 @@ def make_worker(plane: EvalPlane, store: StateStore, executor: FakeExecutor) -> 
             "developing_state": "AI Developing",
             "review_state": "Human Review",
             "reply_comments": False,
+            # MEM-3：评测是离线的，显式关资源闸门，避免依赖本机 RAM/VRAM 或 nvidia-smi。
+            "resource_gate": {"enabled": False},
         },
         "executor": "llm",
     }
