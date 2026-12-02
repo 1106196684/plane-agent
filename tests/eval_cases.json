@@ -192,5 +192,41 @@
       "review_state_patched": false
     },
     "root_cause": "二次校验仍有 finding 时必须 fail loud，不采信模型自称完成"
+  },
+  {
+    "id": "case-013",
+    "name": "显式不限制格式时不得要求补充格式细节",
+    "input": {
+      "name": "述职",
+      "description": "你诞生以来到现在的工作做一个述职，ppt形式。要求有总结有规划。ppt就行不限制风格，但是要务实要落地。",
+      "executor_output": "待确认：工单描述中提到「ppt形式」，但未提供具体的内容或格式要求。请确认是否需要包含特定的幻灯片内容、设计风格或其他细节。",
+      "revised_output": "第1页 述职总览：过去阶段聚焦于本地项目管理、自动化执行与知识沉淀，产出以可复用流程为核心。第2页 工作总结：完成Plane工单自动化、本地模型执行链路、可靠性治理与多轮验收。第3页 问题与改进：弃答识别不足、格式授权理解不足、错误移交文案。第4页 后续规划：补齐显式授权识别、弃答修正路径、评测集回归。第5页 落地指标：首次通过率、返工率、人工介入率、误弃答率。",
+      "state": "ready"
+    },
+    "expect": {
+      "comment_contains": "已完成",
+      "state": "review",
+      "review_state_patched": true,
+      "reflection_called": true
+    },
+    "root_cause": "显式授权不限制格式时，模型不得把格式未细化当阻断性缺信息；纯弃答应先进入 verifier-grounded correction"
+  },
+  {
+    "id": "case-014",
+    "name": "显式不限制格式时修正失败不得索要格式细节",
+    "input": {
+      "name": "述职",
+      "description": "你诞生以来到现在的工作做一个述职，ppt形式。要求有总结有规划。ppt就行不限制风格，但是要务实要落地。",
+      "executor_output": "待确认：工单描述中提到「ppt形式」，但未提供具体的内容或格式要求。请确认是否需要包含特定的幻灯片内容、设计风格或其他细节。",
+      "revised_output": "待确认：仍然需要你提供具体的幻灯片内容、设计风格和结构要求，否则我无法输出。",
+      "state": "ready"
+    },
+    "expect": {
+      "comment_contains": "未交付正文",
+      "comment_not_contains": "请把要什么产物、什么格式",
+      "state": "backlog",
+      "review_state_patched": false
+    },
+    "root_cause": "二次弃答时必须 fail loud，但移交文案不得反向要求用户补充已被授权自由决定的格式"
   }
 ]

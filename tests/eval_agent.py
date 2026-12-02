@@ -171,6 +171,17 @@ def run_case(case: dict) -> dict:
         executor = FakeExecutor(inp.get("executor_output"), inp.get("executor_error"))
         worker = make_worker(plane, store, executor)
 
+        # FIX-G18-5：观测 handle_issue 是否真的调用了修正轮（case-013 断言用）。
+        # 包一层转发，不改行为、不改 handle_issue 的调用约定。
+        reflection_calls: list[bool] = []
+        _orig_reflect = worker._reflection_loop
+
+        def _spy_reflect(*args, **kwargs):
+            reflection_calls.append(True)
+            return _orig_reflect(*args, **kwargs)
+
+        worker._reflection_loop = _spy_reflect
+
         if inp.get("state") == "backlog":
             # 闸门测试：run_once 不应领取该工单
             handled = worker.run_once()
@@ -218,6 +229,7 @@ def run_case(case: dict) -> dict:
                 "review_state_patched": any(p.get("state") == "st-review" for p in plane.patches),
                 "no_stacktrace": "Traceback" not in all_text,
                 "error": type(err).__name__ if err else None,
+                "reflection_called": bool(reflection_calls),
             }
         stop_patchers(worker)
 
@@ -226,10 +238,14 @@ def run_case(case: dict) -> dict:
         needle = expect["comment_contains"]
         if needle not in observed.get("all_text", ""):
             diffs.append(f"评论缺少「{needle}」")
+    if "comment_not_contains" in expect:
+        needle = expect["comment_not_contains"]
+        if needle in observed.get("all_text", ""):
+            diffs.append(f"评论不应包含「{needle}」")
     for key in (
         "state", "comment_count", "executor_called", "review_state_patched",
         "no_stacktrace", "delivery_comment_count", "triaged_column_present",
-        "legacy_row_preserved",
+        "legacy_row_preserved", "reflection_called",
     ):
         if key in expect and observed.get(key) != expect[key]:
             diffs.append(f"{key}: 期望 {expect[key]!r}，实际 {observed.get(key)!r}")
