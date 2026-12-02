@@ -1,5 +1,16 @@
 # 变更说明
 
+## v0.7.0-alpha · 2026-12-02 · 时效路由切强模型 + 系统日期注入（SEQ-1~5）
+
+GROWTH-21 真机复盘：兜底路由虽开了联网工具，但模型仍是 `qwen2.5-coder-7b-instruct`（代码模型，function calling 弱），事件日志 0 条 `tool_call`，产出里的 `[web_search(...)]` 是编造的；工单写死「今天20261201」，模型照抄过期日期得出「当前日期尚未到来」。本批切强模型 + 注入可信日期，不改 G21/G18/TRUST 既有语义。
+
+- **SEQ-1 兜底切 qwen3-8b**：`router.py` 兜底命中时若 `agent.research_fallback_model` 为非空字符串（默认 `qwen/qwen3-8b`）则覆盖 `ctx.model`；缺键/空串/非字符串维持旧行为（一键回退）。保持 `enable_thinking=False`（qwen3 混合思考模型开思考会 content 为空）。`route_fallback` 事件 payload 增加 `model` 字段。三处「不改模型」注释同步更新；`config.py` 默认值与 `config.example.yaml` 同步新增键。显式标签路由仍优先，`routes[].model` 与兜底切同一模型，行为一致。
+- **SEQ-2 系统日期注入**：`llm.py` run() 在 user message 前置「当前日期（系统提供，权威）：YYYY-MM-DD / 工单内出现的日期若与此冲突，以此为准。」，仅当 `enable_tools and prompt_template=="research"` 时注入。日期取 `date.today()`、不写死、不读工单日期；放 user message 不入 system/prompt 模板（KV cache 稳定区）；来自系统故不加 untrusted marker，工单标题/描述仍受隔离。
+- **SEQ-3 测试同步**：`test_router_fallback.py` 改断言为切模型并新增空串/缺键回退、事件 payload 含 model 两例；新增 `test_research_date.py`（fake clock 精确断言、非时效路径逐字不变、system 无日期、marker 隔离）5 项。16 条评测无需改动、保持通过。
+- **SEQ-4 无 tool_call 防呆（建议项）**：`verifier.py` 新增独立 `missing_search_evidence()` 与 finding code，不接入 `verify_output` 主判定（避免触发修正轮）；worker 仅 research 路径在成功时检查 `runtime["tool_calls_done"]`，0 次 web_search 却含来源引用则记一条 `verify` 事件（`severity=advisory`），不判失败、不进 memory「已完成」。新增 `test_missing_search_evidence.py` 4 项。
+- **SEQ-5 真机验证（关键项通过）**：`python -B tests/bench_toolcall.py qwen/qwen3-8b` 场景 A 出现真实 `tool_call: web_search(...)`（工具调用数 1）、场景 B 0 误调、场景 C 不编造。标准 11 满足，本批可宣称治本。
+- **验证**：compileall OK、257 项 unittest（246 + 11 新增）、16/16 评测、`check_prompt.py` OK。未新增模型下载、未改 prompt 正文规则、未削弱 G21/G18/TRUST 语义。
+
 ## v0.6.6-alpha · 2026-12-02 · CI 接入与分层验收（CI-1~3）
 
 - **CI-1 `scripts/check_all.py`**：本地一键自检，7 步固定顺序（AST / 全量单测 / 评测集 / prompt 卫生 / diff-check / 凭据扫描 / 可选锚点）。失败不中断、跑完统一 `FAILED` 列表返回 1；原始输出仅失败步骤回显。`--anchors-file` 支持中英文锚点与 `re:` 前缀，缺失返回 1；`--only <step>` 可重复供 CI 复用，与锚点文件互斥返回 2。凭据扫描按需求四条正则 + 占位符/空串/形参名豁免（本地 dummy key 不误报），命中片段只显示前 8 字符。全部标准库，不读 `config.json`。

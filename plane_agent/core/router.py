@@ -4,8 +4,10 @@
 未命中任何规则 → 用 llm.default_model + prompts/default.md（无模板则用内置硬规则）。
 
 G21-1：标签都没命中时，再看描述是否含时效/事实信号词（今天/最新/股价…）。
-命中则补 enable_tools + research 模板，让无标签的时效工单也能联网查证；
-不改模型（仍用 llm.default_model），避免引入额外模型依赖。显式标签路由始终优先。
+命中则补 enable_tools + research 模板，让无标签的时效工单也能联网查证。
+SEQ-1：命中时若配置了 agent.research_fallback_model（默认 qwen/qwen3-8b，
+具备 function calling 能力），切到该模型；缺键/空串/非字符串维持旧行为
+（仍用 llm.default_model），便于一键回退。显式标签路由始终优先。
 """
 
 from __future__ import annotations
@@ -144,9 +146,15 @@ def resolve_context(
         if signal:
             ctx.enable_tools = True
             ctx.prompt_template = "research"
+            # SEQ-1：切到配置指定的兜底模型；空值/非字符串保留 default（向后兼容、可一键回退）。
+            fallback_model = (cfg.get("agent") or {}).get("research_fallback_model")
+            if isinstance(fallback_model, str) and fallback_model.strip():
+                ctx.model = fallback_model.strip()
+            # qwen3 是混合思考模型：开思考会把 token 全用在 reasoning，content 为空。
+            ctx.enable_thinking = False
             log.info(
-                "工单 %s 未命中标签路由，命中时效信号「%s」→ 兜底开启 tools + research 模板（model 不变）",
-                issue.get("name"), signal,
+                "工单 %s 未命中标签路由，命中时效信号「%s」→ 兜底开启 tools + research 模板，model=%s",
+                issue.get("name"), signal, ctx.model,
             )
             if store is not None:
                 store.log_event(
@@ -154,6 +162,9 @@ def resolve_context(
                     issue_id=str(issue.get("id") or ""),
                     run_id=run_id,
                     model=ctx.model or "",
-                    payload={"signal": signal, "prompt": "research", "enable_tools": True},
+                    payload={
+                        "signal": signal, "prompt": "research",
+                        "enable_tools": True, "model": ctx.model or "",
+                    },
                 )
     return ctx

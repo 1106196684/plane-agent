@@ -854,6 +854,26 @@ class Worker:
                 self.plane.patch_issue(project["id"], issue["id"], {"state": backlog["id"]})
             raise SkipIssue("verification_failed", output[:200])
 
+        # SEQ-4：时效任务 0 次真实 web_search 却写了来源引用 → 只记 trace 供人工复核，
+        # 不判失败、不进修正轮、不改下面的 memory「已完成」写入。
+        if ctx.prompt_template == "research":
+            from .verifier import missing_search_evidence
+
+            mse = missing_search_evidence(
+                output, (ctx.runtime or {}).get("tool_calls_done")
+            )
+            if mse is not None:
+                self.store.log_event(
+                    "verify", issue_id=issue["id"], run_id=run_id,
+                    payload={
+                        "stage": "missing_search_evidence",
+                        "codes": [mse.code], "count": 1,
+                        "model": ctx.model or "",
+                        "severity": "advisory",  # 只标记，不阻断交付
+                    },
+                )
+                log.warning("产出含来源引用但本轮 0 次 web_search，已留痕供人工复核")
+
         progress.step(2, "done")
         # G21-3：只有校验全部通过才写「已完成」摘要。
         self._save_run_memory(issue["id"], issue, output, window=memory_window)

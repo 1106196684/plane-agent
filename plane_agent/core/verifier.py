@@ -14,6 +14,8 @@ from dataclasses import dataclass
 ALLOWED_CODES = {
     "too_short", "missing_item", "format_mismatch", "forbidden_meta",
     "unresolved_placeholder", "forbidden_clarification",
+    # SEQ-4：时效任务 0 次 web_search 却写了来源引用 → 只标记供人工复核，不判失败。
+    "missing_search_evidence",
 }
 
 
@@ -203,3 +205,25 @@ def findings_to_handoff(findings: list[Finding]) -> str:
     lines = [f"待核实：{f.detail}（{f.evidence}）" for f in findings]
     lines.append("以上由自动校验给出，未采信模型自述。")
     return "\n".join(lines)
+
+
+# SEQ-4：模型编造来源引用的常见格式（如 [web_search(...)] / 来源：web_search）。
+_FAKE_SOURCE_RE = re.compile(r"(?:来源[：:]\s*)?\[?web_search\s*\(", re.I)
+
+
+def missing_search_evidence(output: str, tool_calls_done: set[str] | list[str] | None) -> Finding | None:
+    """SEQ-4：0 次真实 web_search 却写了来源引用 → 返回 Finding 供 trace 留痕。
+
+    独立于 verify_output 主判定：不进修正轮、不判失败、不改 memory「已完成」，
+    只在 worker 成功路径记一条 trace 事件供人工复核。避免小模型误调时全盘否定。
+    """
+    done = set(tool_calls_done or [])
+    if "web_search" in done:
+        return None
+    if not _FAKE_SOURCE_RE.search(output or ""):
+        return None
+    return Finding(
+        code="missing_search_evidence",
+        detail="产出包含 web_search 来源引用，但本轮没有真实调用 web_search 工具",
+        evidence="tool_calls_done=[]",
+    )

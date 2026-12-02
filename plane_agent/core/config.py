@@ -80,6 +80,9 @@ def _default_cfg() -> dict:
             # 无标签工单描述命中任一信号词时，自动 enable_tools + research 模板。
             # 显式标签路由优先；设为空列表可关闭兜底。
             "research_fallback_patterns": list(DEFAULT_RESEARCH_FALLBACK_PATTERNS),
+            # SEQ-1：兜底命中时切到具备 function calling 能力的模型。
+            # 非空字符串 → 覆盖 llm.default_model；空串 / 缺键 / 非字符串 → 维持旧行为（可一键回退）。
+            "research_fallback_model": "qwen/qwen3-8b",
             # ---- 跨 run 重复结论评论抑制（G21-4）----
             # 最近 N 条结论评论指纹相同则不再发新评论；0 = 关闭抑制。
             "repeat_comment_window": 3,

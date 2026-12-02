@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import time
+from datetime import date
 
 from ..core import guard as input_guard
 from ..core.text import issue_to_text
@@ -83,13 +84,23 @@ class LLMExecutor(Executor):
             runtime.get("memory_summary") if runtime else None,
             runtime.get("memory_window", 5) if runtime else 5,
         )
+        # SEQ-2：时效/联网路径注入系统当天日期，纠正工单里写死的过期日期。
+        # 只放 user message（不在 system / prompt 模板），避免动态日期使 KV cache 每轮失效；
+        # 取自系统时钟、不读工单描述、不写死具体日期；来自系统故不加 untrusted marker。
+        date_block = ""
+        if use_tools and ctx.prompt_template == "research":
+            date_block = (
+                f"当前日期（系统提供，权威）：{date.today().isoformat()}\n"
+                "工单内出现的日期若与此冲突，以此为准。\n\n"
+            )
+
         for attempt in range(2):
             messages = [
                 {"role": "system", "content": system},
                 {
                     "role": "user",
                     "content": (
-                        f"{memory_block}工单标题："
+                        f"{memory_block}{date_block}工单标题："
                         f"{input_guard.enclose_untrusted(str(issue['name']), marker_key)}\n\n"
                         f"工单描述：\n{input_guard.enclose_untrusted(issue_to_text(issue), marker_key)}"
                     ),

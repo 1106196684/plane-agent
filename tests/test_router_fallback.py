@@ -63,7 +63,42 @@ class TestFallbackRouting(unittest.TestCase):
         ctx = resolve_context(issue, cfg)
         self.assertTrue(ctx.enable_tools)
         self.assertEqual(ctx.prompt_template, "research")
-        self.assertEqual(ctx.model, cfg["llm"]["default_model"])  # 只补工具与模板，不改模型
+        # SEQ-1：兜底命中切到 qwen3-8b（具备 function calling），不再是代码模型。
+        self.assertEqual(ctx.model, cfg["agent"]["research_fallback_model"])
+        self.assertNotEqual(ctx.model, cfg["llm"]["default_model"])
+        self.assertFalse(ctx.enable_thinking)  # qwen3 混合思考模型必须关思考
+
+    def test_empty_fallback_model_keeps_default(self):
+        """SEQ-1：空串/缺键/非字符串 → 回退 default_model（一键回退路径）。"""
+        cfg = _default_cfg()
+        issue = {
+            "id": "i-e1", "name": "新闻",
+            "description_stripped": "去看看今天AI有什么大事记", "labels": [],
+        }
+        for value in ("", None, 123):
+            with self.subTest(value=value):
+                cfg["agent"]["research_fallback_model"] = value
+                ctx = resolve_context(issue, cfg)
+                self.assertEqual(ctx.model, cfg["llm"]["default_model"])
+                self.assertTrue(ctx.enable_tools)  # 只回退模型，工具仍开
+
+    def test_fallback_event_records_model(self):
+        """SEQ-4 验收标准 4：route_fallback payload 含切入的模型。"""
+        cfg = _default_cfg()
+        store = new_store()
+        try:
+            issue = {
+                "id": "i-e2", "name": "新闻",
+                "description_stripped": "查今天股价", "labels": [],
+            }
+            ctx = resolve_context(issue, cfg, store=store)
+            evs = store.events_by_kinds(("route_fallback",))
+            self.assertEqual(len(evs), 1)
+            payload = json.loads(evs[0]["payload"])
+            self.assertEqual(payload["model"], cfg["agent"]["research_fallback_model"])
+            self.assertEqual(payload["model"], ctx.model)
+        finally:
+            store.close()
 
     def test_explicit_label_route_wins(self):
         cfg = _default_cfg()
