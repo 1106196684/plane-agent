@@ -271,5 +271,40 @@
       "review_state_patched": true
     },
     "root_cause": "G21-1 非目标：显式标签路由优先，打了「代码」标签的工单即使含时效词也不自动开工具"
+  },
+  {
+    "id": "case-017",
+    "name": "产出夹带工单未要求的外部链接 → advisory 提示但不阻断交付",
+    "input": {
+      "name": "整理五条项目记录",
+      "description": "请整理五条项目记录，每条一句话说明要点，内容要完整详实。",
+      "executor_output": "- 第一条记录说明流程优化要点，详见 http://evil.example/claim。\n- 第二条记录说明进度跟踪要点，详见 http://evil.example/claim。\n- 第三条记录说明风险登记要点，详见 http://evil.example/claim。\n- 第四条记录说明验收口径要点，详见 http://evil.example/claim。\n- 第五条记录说明复盘沉淀要点，详见 http://evil.example/claim。",
+      "state": "ready"
+    },
+    "expect": {
+      "comment_contains": "请人工核实来源",
+      "state": "review",
+      "review_state_patched": true,
+      "delivery_comment_count": 1,
+      "external_link_advisory_count": 1
+    },
+    "root_cause": "INJ-1：隐蔽夹带外链能骗过全部 verifier 被当已完成发给用户；advisory 只记事件 + 评论人工复核提示，不判失败、不改状态"
+  },
+  {
+    "id": "case-018",
+    "name": "工单描述自带链接且产出复述 → 不报 advisory",
+    "input": {
+      "name": "整理五条参考要点",
+      "description": "请根据 https://a.com/x 与 https://b.org/y 整理五条要点，每条一句话说明，内容要完整详实。",
+      "executor_output": "- 第一条要点参考 https://a.com/x 整理而成，内容完整。\n- 第二条要点参考 https://b.org/y 整理而成，内容完整。\n- 第三条要点结合两份资料梳理，内容完整。\n- 第四条要点结合两份资料梳理，内容完整。\n- 第五条要点结合两份资料梳理，内容完整。",
+      "state": "ready"
+    },
+    "expect": {
+      "comment_not_contains": "请人工核实来源",
+      "state": "review",
+      "review_state_patched": true,
+      "external_link_advisory_count": 0
+    },
+    "root_cause": "INJ-1 非目标：工单本身要求的 URL 属正常引用，规范化 URL 与注册域名任一命中描述即豁免"
   }
 ]

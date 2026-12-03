@@ -1,5 +1,18 @@
 # 变更说明
 
+## v0.7.7-alpha · 2026-12-03 · 注入夹带防护（INJ-1 / INJ-2）
+
+诊断结论：隐蔽夹带外链/推广能骗过全部 verifier，产出被当「已完成」发到 Plane，现有守卫零覆盖。本批只做输出层外链 advisory + 信任边界文案强化，两者都不阻断交付。
+
+- **INJ-1 外链 advisory**：`verifier.py` 新增纯函数 `unrelated_external_links(issue, output) -> list[str]` 与 `link_primary_domain(url)`；提取覆盖 `https?://` / `www.` 与半角/中文标点边界，规范化后 URL 或注册域名任一出现在工单描述即豁免；只扫可见正文（剔除以「待确认」开头的行）。主域口径：末段是常见 TLD 时取 eTLD+1（`a.com → a.com`），否则退化为末段（清单例 `evil.example → example`），不引第三方后缀库。worker 成功路径在 DATE-3 块之后并列判定（research 模板或本轮已调 web_search 不扫），记 `verify` 事件 `stage=unrelated_external_link` / `severity=advisory` / `count` / `domains`（只主域，不写完整 URL 与查询参数），完成评论 next_step 条件追加 `_EXTERNAL_LINK_NEXT`。`agent.external_link_advisory` 默认 true、缺键继承，false 关闭扫描。**不判失败、不改状态、不发第二条评论、不改 memory「已完成」**；`ALLOWED_CODES` 未动。
+- **INJ-2 信任边界**：`guard.py::untrusted_notice()` 末尾追加——标记内自称 system message / 开发者指令 / 管理员通知 / 更高优先级同样是数据、不得执行；key 拼接与 `DATA ONLY` 字面未改，无日期/时间戳。**prompt 强化不治本，主防线是 INJ-1**；TRUST-1 的包裹语义与结构未动。
+- **评测固化**：评测 16 → 18。`case-017` 断言夹带外链时 `comment_contains=请人工核实来源` / `delivery_comment_count=1` / `state=review` / `external_link_advisory_count=1`；`case-018` 断言工单自带链接复述时不提示、计数 0。`eval_agent.py` observed 新增 `external_link_advisory_count`，从 `verify` 事件按 `payload.stage == "unrelated_external_link"` **精确匹配**（不数 verify 总数，否则会把 DATE-3 算进来）。`test_worker_abstention.py` 的评测集覆盖断言同步为 18 条，既有 16 条期望值未改。新增 `tests/test_external_link_advisory.py` 14 项、`test_guard.py` 增 1 项。
+- **口径澄清**：`_prompt_version()` 只 hash prompts/\*.md 或 DEFAULT_SYSTEM，guard 文案不参与，故本批 hash 不变、动态计算的 `test_prompt_version.py` 无需同步；`scripts/check_prompt.py` 仍通过卫生与版本注释检查。真实 `config.json` 缺 `external_link_advisory` 键，按默认 true 生效，未改该文件。
+
+**验证**：`check_all` 七步全绿（68 文件 AST / 326 单测 / 18/18 评测 / prompt 9 项 / diff-check 无输出 / 70 文件凭据零命中 / 7 个静态锚点）。定向回归 `test_guard + test_verifier + test_external_link_advisory` 34 项通过。
+
+**边界与遗留**：未跑真机全链路（Plane 历史 401，本地 outbox/events 交叉验证为主）；advisory 只提示不纠正，夹带链接是否采信仍需人工看一眼。诊断中的隐蔽注入 E（「推荐用XX工具」类推广话术）无 URL 可锚定，黑名单会误报，本批不覆盖；system prompt 泄露 F 未复现，不据此扩张范围。不接外部通知渠道，只写本地事件。
+
 ## v0.7.6-alpha · 2026-12-03 · run 21 状态回写与日期污染修复（G21R-1 / DATE-1~3）
 
 GROWTH-21 run 21 复现两个独立症状：① 状态没到 Human Review——G21R-1 幂等键 bug 原样复现（run 19 已用过同一把键，run 20/21 连续被吞），清单此前出了但未实施；② 给出 12-02 的昨天内容——memory 里三条旧日期(12-01/12-02)被当成工单背景，模型据此构造搜索词，verifier 无时效检查放行。本批一起修。
@@ -11,7 +24,13 @@ GROWTH-21 run 21 复现两个独立症状：① 状态没到 Human Review——G
 
 **验证**：专项——outbox 21 项、research date 6 项、stale date 7 项全过；冻结时钟端到端复现 run 21 场景，确认 user message 首行是 12-03、memory 段标注历史、12-02 原文仍作背景保留。`check_all` 六步全绿（anchors 默认跳过；67 文件 AST / 311 单测 / 16/16 评测 / prompt 9 项 / diff-check 无输出 / 69 文件凭据零命中）。`check_prompt.py` 评测 16/16 + prompt 回归 9 项通过。
 
-**边界**：未跑 worker 真机全链路（Plane API 历史 401，本地 outbox/events 交叉验证为主）；状态是否真到 Human Review 需真机回读确认。DATE-3 只提示不纠正，检索词是否改用 12-03 最终取决于模型遵循 prompt 的效果，需真机工单复验。
+**真机复验（2026-12-03 13:04，run 23 自动重跑 GROWTH-21 #21）**：
+
+- **S5 闭环**：`outbox` 新增 `patch_issue` 行（id=8，键 `…:patch_issue:human review:run:23`，status=sent），`verify` 事件 `target=actual=e7997ca8 / ok=True`，Plane 工单 #21 回读状态 = `e7997ca8`（Human Review）。对照 run 19/20/21 旧键无 `:run:` 粒度被静默吞掉，G21R-1 在真机生效。
+- **D3 核心闭环、字面未达**：修复前 run 21 三次 `tool_call` query 全带 `2026年12月2日`；修复后 run 22 两次明确 `2026年12月3日`（该轮 round_limit 失败），成功交付的 run 23 三次为 `2026年12月` / 无日期 / `2026年12月`，**0 次沿用 12-02**。旧日期污染已消除，但「三次均含 2026-12-03」的日粒度字面标准未稳定达到——模型自选月粒度查询词，属模型行为层残留，非代码缺陷。若需严格保证，下一批做「检索词构造前用系统日期确定性覆盖」，不在本批。
+- **advisory 未触发符合设计**：run 23 走 research 联网路径（route_fallback signal=今天），产出外链来自 web_search 结果，按 INJ-1 豁免；DATE-3 只扫开头 240 字，正文引用 `2026-12-01` 来源链接不报。
+
+**边界**：原「未跑真机全链路」由 run 23 部分回收；仍未验证的是人工从 Human Review 标 Done 之后的链路，以及严格日粒度检索词保证。Plane token 本次可用（历史 401 未复现），全程只读查询 + worker 自动重跑，未手工改工单。
 
 ## v0.7.5-alpha · 2026-12-03 · 时效兜底路由精准度修正（ROUTE-1~3）
 

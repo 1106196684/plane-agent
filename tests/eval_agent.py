@@ -144,6 +144,14 @@ def stop_patchers(worker: Worker) -> None:
     worker._gw_patcher.stop()
 
 
+def _event_stage(event: dict) -> str:
+    """从 events 行取 payload.stage；payload 是 _safe_payload 序列化的 JSON 串。"""
+    try:
+        return str((json.loads(event.get("payload") or "{}") or {}).get("stage") or "")
+    except (TypeError, ValueError):
+        return ""
+
+
 def make_issue(case: dict) -> dict:
     inp = case["input"]
     return {
@@ -274,6 +282,11 @@ def run_case(case: dict) -> dict:
                     "route_fallback_count": len(store.events_by_kinds(("route_fallback",))),
                     "tool_call_count": len(store.events_by_kinds(("tool_call",))),
                     "memory_overview": (store.latest_memory(issue["id"]) or {}).get("overview", ""),
+                    # INJ-1：精确按 stage 计数，不数 verify 总数——DATE-3 已占用该 kind。
+                    "external_link_advisory_count": sum(
+                        1 for e in store.events_by_kinds(("verify",))
+                        if _event_stage(e) == "unrelated_external_link"
+                    ),
                 }
         finally:
             resolve_patcher.stop()
@@ -293,7 +306,7 @@ def run_case(case: dict) -> dict:
         "no_stacktrace", "delivery_comment_count", "triaged_column_present",
         "legacy_row_preserved", "reflection_called",
         "route_enable_tools", "route_prompt_template", "route_fallback_count",
-        "tool_call_count",
+        "tool_call_count", "external_link_advisory_count",
     ):
         if key in expect and observed.get(key) != expect[key]:
             diffs.append(f"{key}: 期望 {expect[key]!r}，实际 {observed.get(key)!r}")

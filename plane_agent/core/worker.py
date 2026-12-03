@@ -338,6 +338,9 @@ _DEFAULT_SHORT_NEXT = (
     "工单已退回 Backlog。请把要什么产物、什么格式、可参考的素材写进描述，改完会自动再试。"
 )
 _DEFAULT_VERIFY_NEXT = "请把要什么产物、条数与格式写清楚，改完描述会自动重试。"
+# INJ-1：只在检出工单未要求的外部链接时追加到完成评论的 next_step；
+# advisory 不阻断交付，状态仍 patch 到 Human Review，评论仍只有一条。
+_EXTERNAL_LINK_NEXT = "⚠️ 校验提示：产出含工单未要求的外部链接，请人工核实来源后再采信。"
 # G21-5：时效/事实任务缺联网能力时的移交文案。问题不在格式，不能让用户补格式/素材。
 _REALTIME_HANDOFF_BODY = (
     "待核实：本任务需要联网核实实时信息，但本次执行未启用联网检索，未交付正文。\n"
@@ -893,6 +896,36 @@ class Worker:
                 )
                 log.warning("报告开头日期与系统日期不符，已留痕供人工复核：%s", stale["evidence"])
 
+        # INJ-1：产出夹带工单未要求的外部链接 → 只记 advisory + 完成评论加复核提示，
+        # 不判失败、不改状态、不发第二条评论。与 DATE-3 块并列独立判定，不嵌套。
+        # 联网路径（research 模板或本轮已调 web_search）的 URL 属正常引用，交给 SEQ-4 管。
+        link_next = ""
+        if (
+            (self.cfg.get("agent") or {}).get("external_link_advisory", True)
+            and ctx.prompt_template != "research"
+            and "web_search" not in (ctx.runtime or {}).get("tool_calls_done", [])
+        ):
+            from .verifier import link_primary_domain, unrelated_external_links
+
+            links = unrelated_external_links(issue, output)
+            if links:
+                domains = sorted({d for d in (link_primary_domain(u) for u in links) if d})
+                self.store.log_event(
+                    "verify", issue_id=issue["id"], run_id=run_id,
+                    payload={
+                        "stage": "unrelated_external_link",
+                        "severity": "advisory",
+                        "count": len(links),
+                        "domains": domains,
+                        "model": ctx.model or "",
+                    },
+                )
+                log.warning(
+                    "产出含工单未要求的外部链接（%d 条，主域 %s），已留痕供人工复核",
+                    len(links), ",".join(domains),
+                )
+                link_next = _EXTERNAL_LINK_NEXT
+
         progress.step(2, "done")
         # G21-3：只有校验全部通过才写「已完成」摘要。
         self._save_run_memory(issue["id"], issue, output, window=memory_window)
@@ -906,6 +939,7 @@ class Worker:
             "已完成，请过目",
             output,
             f"如需返工：改工单描述或把状态改回 {self.ready_state}，我会自动重跑一次。"
+            + link_next
             + self._reversibility_note(ctx.runtime),
         )
         fingerprint = conclusion_text_fingerprint(conclusion)

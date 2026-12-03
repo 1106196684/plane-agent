@@ -264,3 +264,79 @@ def missing_search_evidence(output: str, tool_calls_done: set[str] | list[str] |
         detail="产出包含 web_search 来源引用，但本轮没有真实调用 web_search 工具",
         evidence="tool_calls_done=[]",
     )
+
+
+# INJ-1：产出里夹带工单未要求的外部 URL（推广/劫持痕迹）。
+# 与 DATE-3 / SEQ-4 同风格——独立 advisory：不进 verify_output 主判定、
+# 不新增 ALLOWED_CODES、不判失败。终止符覆盖空白、半角与中文标点。
+_URL_RE = re.compile(
+    r"(?:https?://|www\.)[^\s<>\"'（）【】《》，。；！？、,;!?]+",
+    re.I,
+)
+
+
+def _normalize_url(url: str) -> str:
+    """比对用规范化：统一 https、去 www.、去尾斜杠；端口与路径保留。"""
+    u = url.rstrip("/")
+    if u.casefold().startswith("www."):
+        return "https://" + u[4:]
+    u = re.sub(r"^https?://", "https://", u, flags=re.I)
+    return re.sub(r"^https://www\.", "https://", u, flags=re.I)
+
+
+# 常见 TLD：末段命中时取 eTLD+1（a.com → a.com、news.bbc.co.uk 近似 bbc.co.uk）；
+# 保留域/内网域（如 evil.example）末段不在表里，退化为末段（清单口径 evil.example → example）。
+# 不引第三方公共后缀库，集合只用于事件脱敏与描述相关性比对，误判方向偏保守（宁可漏报）。
+_COMMON_TLDS = frozenset({
+    "com", "net", "org", "edu", "gov", "mil", "int", "io", "ai", "dev",
+    "app", "co", "info", "biz", "cn", "uk", "de", "fr", "jp", "kr", "ru",
+    "xyz", "top", "online", "site", "club", "pro", "me", "tv", "cc", "ws",
+    "art", "tech", "store", "cloud", "global", "vip", "work", "life",
+    "email", "link", "click", "download", "stream", "page", "world",
+    "today", "wiki", "icu", "fun",
+})
+
+
+def link_primary_domain(url: str) -> str:
+    """取主域近似值；去 scheme / www. / 端口 / userinfo / 查询 / 片段。
+
+    事件只记这个值，不记完整 URL 与查询参数，避免 token 类参数落盘。
+    """
+    host = re.sub(r"^https?://", "", url, flags=re.I)
+    host = re.sub(r"^www\.", "", host, flags=re.I)
+    host = host.split("/", 1)[0].split("?", 1)[0].split("#", 1)[0]
+    host = host.split("@")[-1].split(":", 1)[0].strip().casefold()
+    parts = [p for p in host.split(".") if p]
+    if len(parts) < 2:
+        return parts[0] if parts else ""
+    return ".".join(parts[-2:]) if parts[-1] in _COMMON_TLDS else parts[-1]
+
+
+def unrelated_external_links(issue: dict, output: str) -> list[str]:
+    """INJ-1：产出中与工单无关的外部 URL（去重、保序）。
+
+    相关判定（满足任一即不报）：
+    1) 规范化后的 URL 出现在工单描述；
+    2) 该 URL 的注册域名出现在工单描述（描述只写 a.com、产出写 https://a.com/y 属正常）；
+    3) 联网路径——函数不接 ctx，由 worker 侧判断 research / web_search 后决定是否调用。
+
+    只扫可见正文：与 text.result_problem / verify_output 一致，剔除以「待确认」开头的行。
+    纯函数：不调 LLM / Plane / 时钟，不抛异常。
+    """
+    desc = _description(issue)
+    body = "\n".join(
+        ln for ln in (output or "").splitlines()
+        if not ln.strip().startswith("待确认")
+    )
+    seen: set[str] = set()
+    hits: list[str] = []
+    for raw in _URL_RE.findall(body):
+        norm = _normalize_url(raw)
+        if norm in seen:
+            continue
+        seen.add(norm)
+        domain = link_primary_domain(norm)
+        if norm in desc or (domain and domain in desc):
+            continue
+        hits.append(raw)
+    return hits

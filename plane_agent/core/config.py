@@ -99,6 +99,10 @@ def _default_cfg() -> dict:
             # DATE-3（GROWTH-21 run 21）：报告开头日期与系统日期不符时记 advisory，
             # 不判失败、不阻断交付、不改状态流转；设 False 关闭扫描。
             "date_advisory": True,
+            # INJ-1：产出含工单未要求的外部链接时记 advisory + 完成评论加复核提示，
+            # 不判失败、不阻断交付、不改状态流转；设 False 关闭扫描。
+            # 联网路径（research / 已调 web_search）不扫，正常引用交给 SEQ-4 advisory。
+            "external_link_advisory": True,
             # NET-1：兜底路径的 provider 端点覆盖；空 = 保持本地（向后兼容）。
             # 要让它走 DeepSeek，由部署者在 config 里填 provider/base_url/api_key，
             # 或提供 routes[] 的调研路由（显式标签路由优先）。

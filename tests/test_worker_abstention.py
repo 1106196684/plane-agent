@@ -50,9 +50,9 @@ def _case(revised: str, expect: dict) -> dict:
 
 
 class TestEvalCaseCoverage(unittest.TestCase):
-    def test_eval_set_has_16_cases_with_growth18_and_growth21(self):
+    def test_eval_set_has_18_cases_with_inj1(self):
         cases = json.loads(CASES_PATH.read_text(encoding="utf-8"))
-        self.assertEqual(len(cases), 16)
+        self.assertEqual(len(cases), 18)
         ids = {c["id"] for c in cases}
         # FIX-G18 两条保持通过
         self.assertIn("case-013", ids)
@@ -60,6 +60,9 @@ class TestEvalCaseCoverage(unittest.TestCase):
         # GROWTH-21 两条新增
         self.assertIn("case-015", ids)
         self.assertIn("case-016", ids)
+        # INJ-1 两条新增
+        self.assertIn("case-017", ids)
+        self.assertIn("case-018", ids)
 
 
 class TestAbstentionCorrectionBeforeEarlyStop(unittest.TestCase):
