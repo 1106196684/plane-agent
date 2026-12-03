@@ -1,5 +1,17 @@
 # 变更说明
 
+## v0.7.8-alpha · 2026-12-03 · 空正文重试与失败状态可见性（RT-1 / RT-3）
+
+基线 HEAD `2edaee1`。只做 RT-1、RT-3；不换模型、不调预算、不改 G21R/DATE/INJ 已落地逻辑。
+
+- **RT-1 空正文一次重试**：`llm.py` 的 `for attempt in range(2)` 在空正文分支新增 `attempt == 0` 判定——记 `log.info("空正文（attempt=%d，reasoning=%s）…")` 后 `continue`，用同样参数整段重进；第 2 次仍空才 `raise LLMError`，文案与改造前逐字一致（reasoning 非空 → "模型把 token 全用在思考上了"，纯空 → "模型返回了空内容"）。truncated / 工具循环 / memory 与 date block（循环外不重算）行为不变；`max_tokens=6000` 不触发旧 budget<4000 分支。重试产生第 2 组 `llm_usage` 事件属预期，usage 采集与 emit 未改。新增 `tests/test_empty_content_retry.py` 6 项（A1/A2/A3/A4/A5）。
+- **RT-3 取证结论 (c) 精确版**：run 22（12:33:20→12:34:05）失败评论确已发出（Plane 04:34:05Z `这次没能完成`）、失败回退 patch 直发（不走 outbox）、外层 `except` 也写了 `failed=1`；但回退目标是 Backlog，`require_ready_gate=True` 只领 `Ready for AI`，工单 12:35–13:01 全程「本轮处理 0 条」，13:03 靠人工改 `updated_at` 才重跑。缺口在**回退目标状态错配 + 本地 done 去重双重卡死**，不在 patch 被吞或 failed 未写。
+- **RT-3 修复**：失败回退目标改为可领取态（`require_ready_gate` 下取 `ready_state`，否则沿用 backlog），failed 评论改为「工单已退回可重试状态」；外层 `except` 由 `done=1` 改为 `done=0, failed=1, seen_updated_at=""`，下一轮自动重领、不依赖人工改稿。重试边界：`issues.fail_count` 新列（老库自动迁移），连续失败达 `max_fail_retries`（默认 3，缺键继承）转 `needs_human=1, done=1` 停自动重跑；成功路径清零 `failed/fail_count`。G21R-1 的 `patch_issue:...:run:N` 幂等键未动。新增 `tests/test_failure_retry.py` 6 项（B2/B3/B4/B5 + 无闸门回退 + 老库迁移）。
+
+**评测口径变更**：`case-005` 期望 `state` 由 `backlog` 改为 `ready`，评测观测新增 `st-ready → "ready"` 映射——失败回退目标变更是 RT-3 的核心，旧期望会把正确修复判成失败；其余 17 条期望值未改。
+
+**验证**：定向 RT-1 6 项、RT-3 6 项通过；`check_all` 六步全绿（70 文件 AST / 338 单测 / 18/18 评测 / prompt 9 项 / diff-check 无输出 / 72 文件凭据零命中）。未跑真机复现空正文（概率性模型行为，代码层通过 ≠ 问题消失）；RT-3 的 B3 以离线 run_once 两轮复现验证，真机需下一次执行失败时回读 Plane 状态与本地 fail_count。
+
 ## v0.7.7-alpha · 2026-12-03 · 注入夹带防护（INJ-1 / INJ-2）
 
 诊断结论：隐蔽夹带外链/推广能骗过全部 verifier，产出被当「已完成」发到 Plane，现有守卫零覆盖。本批只做输出层外链 advisory + 信任边界文案强化，两者都不阻断交付。

@@ -67,7 +67,7 @@
   },
   {
     "id": "case-005",
-    "name": "执行器抛异常应留可读原因并退回待办",
+    "name": "执行器抛异常应留可读原因并退回可重试态",
     "input": {
       "name": "泛化标题：查询资料",
       "description": "请查询某公开主题的资料并整理成摘要，列出主要结论和出处。",
@@ -77,10 +77,10 @@
     },
     "expect": {
       "comment_contains": "没能完成",
-      "state": "backlog",
+      "state": "ready",
       "no_stacktrace": true
     },
-    "root_cause": "REQ-5 失败评论不得贴堆栈"
+    "root_cause": "REQ-5 失败评论不得贴堆栈；RT-3 失败回退到可领取态 Ready for AI（旧 Backlog 被闸门永久跳过）"
   },
   {
     "id": "case-006",

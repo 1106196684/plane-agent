@@ -45,6 +45,9 @@ agent:
   max_tool_calls: 4         # MAX-1：工具回填逐轮累积，6→4 控 prompt 峰值，触顶收敛
   max_run_seconds: 900      # 单次执行墙钟上限 15 分钟，触顶收敛
   max_state_mismatches: 2   # 状态回读连续不符 2 次转 needs_human，停止自动重试
+  # RT-3：执行失败后自动重试上限（含首次），达上限转 needs_human 停自动重跑。
+  # 失败工单回退到 ready_state 并把本地 done 清 0，下一轮自动重领；缺键继承 3。
+  max_fail_retries: 3
 
   # ---- 记忆分层（OPT-5）----
   memory_window: 5          # 同一工单保留最近 N 条三段式摘要，重跑时注入最新一条

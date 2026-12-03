@@ -81,6 +81,9 @@ def _default_cfg() -> dict:
             "max_tool_calls": 4,
             "max_run_seconds": 900,
             "max_state_mismatches": 2,
+            # RT-3：同工单连续自动重试上限（含首次失败），达上限转 needs_human 停自动重跑。
+            # 缺键/非正整数回退默认 3，不让单次概率性失败永久卡单，也不无限重跑。
+            "max_fail_retries": 3,
             "memory_window": 5,
             "reflection_rounds": 1,
             "reflection_min_findings": 1,

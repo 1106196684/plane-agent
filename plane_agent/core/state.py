@@ -25,7 +25,8 @@ CREATE TABLE IF NOT EXISTS issues (
     seen_updated_at TEXT,
     updated_at  TEXT,
     state_mismatch_count INTEGER NOT NULL DEFAULT 0,
-    needs_human INTEGER NOT NULL DEFAULT 0
+    needs_human INTEGER NOT NULL DEFAULT 0,
+    fail_count INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS runs (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -101,9 +102,11 @@ class StateStore:
             self._conn.execute("ALTER TABLE issues ADD COLUMN triaged INTEGER NOT NULL DEFAULT 0")
             self._conn.commit()
         # OPT-3 语义级熔断：老库补状态不符计数 + needs_human 标记列
+        # RT-3：fail_count 记录同工单连续自动重试次数，达上限转 needs_human。
         for col, ddl in (
             ("state_mismatch_count", "ALTER TABLE issues ADD COLUMN state_mismatch_count INTEGER NOT NULL DEFAULT 0"),
             ("needs_human", "ALTER TABLE issues ADD COLUMN needs_human INTEGER NOT NULL DEFAULT 0"),
+            ("fail_count", "ALTER TABLE issues ADD COLUMN fail_count INTEGER NOT NULL DEFAULT 0"),
         ):
             if col not in cols:
                 self._conn.execute(ddl)

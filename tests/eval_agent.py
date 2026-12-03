@@ -264,6 +264,9 @@ def run_case(case: dict) -> dict:
                     final_state = "review"
                 elif any(p.get("state") == "st-backlog" for p in plane.patches):
                     final_state = "backlog"
+                # RT-3：失败回退目标是可领取态（Ready for AI），不再是 Backlog
+                elif any(p.get("state") == "st-ready" for p in plane.patches):
+                    final_state = "ready"
                 else:
                     final_state = "unchanged"
                 observed = {

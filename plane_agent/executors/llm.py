@@ -156,6 +156,14 @@ class LLMExecutor(Executor):
             if not content:
                 reasoning = (choice.get("message", {}).get("reasoning_content") or "").strip()
                 hint = "模型把 token 全用在思考上了" if reasoning else "模型返回了空内容"
+                # RT-1：概率性空正文（如收敛轮只有 reasoning）用一次整段重试兜住；
+                # 第 2 次仍空才 fail-loud，文案与改造前逐字一致，不伪造内容。
+                if attempt == 0:
+                    log.info(
+                        "空正文（attempt=%d，reasoning=%s），重试一次；%s",
+                        attempt, "非空" if reasoning else "空", hint,
+                    )
+                    continue
                 raise providers.LLMError(
                     f"{hint}，当前模型 {model} 不适合直接当执行器；"
                     f"换非思考模型、调大 max_tokens，或在路由里设 enable_thinking=false。"

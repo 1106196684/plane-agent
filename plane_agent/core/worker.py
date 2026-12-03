@@ -751,11 +751,18 @@ class Worker:
                 conclusion_html(
                     "这次没能完成",
                     readable_error(exc),
-                    "工单已退回 Backlog，稍后会自动重试；急用的话请检查描述或模型服务。",
+                    "工单已退回可重试状态，稍后会自动重试；急用的话请检查描述或模型服务。",
                 ),
             )
-            if backlog:
-                self.plane.patch_issue(project["id"], issue["id"], {"state": backlog["id"]})
+            # RT-3：回退目标必须是「下一轮可领取」的状态。require_ready_gate 下
+            # 只有 ready_state（Ready for AI）可领，退回 Backlog 会让闸门永久跳过，
+            # 这正是 run 22 失败后卡住、靠人工改 updated_at 才重跑的根因。
+            retry_state = (
+                _state_by_name(states, self.ready_state) or backlog
+                if self.require_ready_gate else backlog
+            )
+            if retry_state:
+                self.plane.patch_issue(project["id"], issue["id"], {"state": retry_state["id"]})
             log.error("失败 %s: %s", seq, traceback.format_exc())
             raise
         finally:
@@ -1539,6 +1546,9 @@ class Worker:
                         project_id=project["id"],
                         seq=f"{project.get('identifier')}-{issue.get('sequence_id')}",
                         done=1,
+                        # RT-3：成功即清零失败计数与失败标记，下一轮同工单不再背历史失败。
+                        failed=0,
+                        fail_count=0,
                         seen_updated_at=self.issue_updated_at(project, issue["id"]),
                     )
                     handled += 1
@@ -1553,13 +1563,28 @@ class Worker:
                     )
                 except Exception:  # noqa: BLE001
                     log.error(traceback.format_exc(limit=2))
+                    # RT-3：失败工单留 failed=1 作「失败待重试」标记，但 done=0
+                    # 让下一轮能重新领取——不依赖人工改 updated_at。seen_updated_at
+                    # 清空，避免与「用户改稿→重新处理」判据混用。连续失败次数达
+                    # max_fail_retries 上限后转 needs_human，停止自动重跑。
+                    prior = entry.get("fail_count") or 0 if entry else 0
+                    fail_count = int(prior) + 1
+                    max_retries = max(1, int(self.agent_cfg.get("max_fail_retries", 3)))
+                    exhausted = fail_count >= max_retries
                     self.store.set_issue(
                         issue_id=issue["id"],
                         project_id=project["id"],
-                        done=1,
+                        done=1 if exhausted else 0,
                         failed=1,
-                        seen_updated_at=self.issue_updated_at(project, issue["id"]),
+                        fail_count=fail_count,
+                        needs_human=1 if exhausted else 0,
+                        seen_updated_at="" if not exhausted else self.issue_updated_at(project, issue["id"]),
                     )
+                    if exhausted:
+                        log.warning(
+                            "工单 %s 连续失败 %d 次达上限，转 needs_human 等待人工介入",
+                            issue.get("sequence_id"), fail_count,
+                        )
                     handled += 1
                 finally:
                     # 工单处理完（成功/跳过/失败都发了评论），把评论水位线推到此刻，
