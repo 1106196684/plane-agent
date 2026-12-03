@@ -42,7 +42,7 @@ agent:
   verify_state_after_write: true
 
   # ---- 熔断预算（OPT-3）----
-  max_tool_calls: 6         # 单次执行最多调用工具 6 次，触顶收敛
+  max_tool_calls: 4         # MAX-1：工具回填逐轮累积，6→4 控 prompt 峰值，触顶收敛
   max_run_seconds: 900      # 单次执行墙钟上限 15 分钟，触顶收敛
   max_state_mismatches: 2   # 状态回读连续不符 2 次转 needs_human，停止自动重试
 
@@ -77,6 +77,10 @@ agent:
   # 留空字符串 "" 可回退到 llm.default_model（旧行为，可一键回退）。
   # 注意：真实 config.json 里的旧值不会被本模板自动覆盖，需自行改成同一模型名。
   research_fallback_model: "qwen3.5-4b-uncensored-hauhaucs-aggressive"
+  # MAX-1：时效兜底路径（无标签 + 时效词，GROWTH-21 主场景）的生成预算。
+  # 混合思考模型 reasoning 占大头，1600→3200 时正文为 0，6000 实测可正常收尾。
+  # 留空 / 非正整数 → 回退全局 llm.max_tokens（一键回退）。
+  research_fallback_max_tokens: 6000
 
   # ---- 跨 run 重复结论评论抑制（G21-4）----
   # 最近 N 条结论评论的核心文本指纹相同 → 本次不再发新评论，只 patch 状态并记事件。
@@ -111,7 +115,8 @@ llm:
 local_model:
   enabled: true
   lms_bin: ""            # 留空自动探测 %USERPROFILE%/.lmstudio/bin/lms.exe
-  context_length: 8192
+  # MAX-1：16384 真机加载验证通过（权重 4.17 GiB，8GB 卡余量充足）
+  context_length: 16384
   parallel: 1
   ttl_seconds: 900       # LM Studio 侧 inactive TTL 兜底；worker 主动卸载看 idle_unload
   gpu: "max"
@@ -154,7 +159,7 @@ web_search:
   search_depth: "basic"     # basic | advanced（advanced 更准但更慢/更贵）
   max_results: 5
   result_chars: 500         # 每条结果正文截断长度
-  max_chars: 4000           # 单次回填给模型的总长度上限（保护本地模型上下文）
+  max_chars: 2000           # MAX-1：单次回填上限 4000→2000，配合 4 次调用控 prompt 峰值
 
 # ---- 路由规则：标签 → 模型 + prompt 模板 ----
 # 工单命中的标签（含其中一个即命中），按顺序匹配第一条。
@@ -166,6 +171,7 @@ routes:
     prompt: "research"
     enable_thinking: false
     enable_tools: true      # 调研路由允许联网搜索（需配 TAVILY_API_KEY）
+    max_tokens: 6000        # MAX-1：research 路由预算；code 路线保持全局 1600
   - labels: ["代码", "code", "coding"]
     model: "qwen2.5-coder-7b-instruct"
     prompt: "code"

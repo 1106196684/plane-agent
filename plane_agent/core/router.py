@@ -9,6 +9,8 @@ SEQ-1：命中时若配置了 agent.research_fallback_model（默认
 qwen3.5-4b-uncensored-hauhaucs-aggressive，具备稳定的 function calling 能力），
 切到该模型；缺键/空串/非字符串维持旧行为
 （仍用 llm.default_model），便于一键回退。显式标签路由始终优先。
+MAX-1：research 路径（显式标签 + 时效兜底）可用 route.max_tokens /
+agent.research_fallback_max_tokens 覆盖全局 llm.max_tokens；无效值回退全局。
 """
 
 from __future__ import annotations
@@ -32,6 +34,8 @@ class Route:
     prompt: Optional[str] = None
     enable_thinking: bool = False
     enable_tools: bool = False
+    # MAX-1：路由级生成预算覆盖；None = 用全局 llm.max_tokens。
+    max_tokens: Optional[int] = None
 
 
 def issue_labels(issue: dict, label_names: dict[str, str] | None = None) -> list[str]:
@@ -56,6 +60,17 @@ def issue_labels(issue: dict, label_names: dict[str, str] | None = None) -> list
     return out
 
 
+def _positive_int(value) -> Optional[int]:
+    """MAX-1：只接受正整数预算；缺键/空串/非数字/<=0 → None（回退全局值）。"""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int) and value > 0:
+        return value
+    if isinstance(value, str) and value.strip().isdigit() and int(value.strip()) > 0:
+        return int(value.strip())
+    return None
+
+
 def parse_routes(cfg: dict) -> list[Route]:
     routes: list[Route] = []
     for r in cfg.get("routes") or []:
@@ -69,6 +84,7 @@ def parse_routes(cfg: dict) -> list[Route]:
                 prompt=(r.get("prompt") or "").strip() or None,
                 enable_thinking=bool(r.get("enable_thinking", False)),
                 enable_tools=bool(r.get("enable_tools", False)),
+                max_tokens=_positive_int(r.get("max_tokens")),
             )
         )
     return routes
@@ -132,12 +148,16 @@ def resolve_context(
                 ctx.prompt_template = route.prompt
             ctx.enable_thinking = route.enable_thinking
             ctx.enable_tools = route.enable_tools
+            # MAX-1：路由级预算覆盖（None = 保持全局 llm.max_tokens）。
+            if route.max_tokens is not None:
+                ctx.max_tokens = route.max_tokens
             log.info(
-                "工单 %s 命中路由标签 %s → model=%s prompt=%s",
+                "工单 %s 命中路由标签 %s → model=%s prompt=%s max_tokens=%s",
                 issue.get("name"),
                 route.labels,
                 ctx.model,
                 ctx.prompt_template,
+                ctx.max_tokens,
             )
             matched = True
             break
@@ -151,11 +171,17 @@ def resolve_context(
             fallback_model = (cfg.get("agent") or {}).get("research_fallback_model")
             if isinstance(fallback_model, str) and fallback_model.strip():
                 ctx.model = fallback_model.strip()
+            # MAX-1：兜底路径（GROWTH-21 主场景）的预算覆盖；无效值回退全局。
+            fallback_budget = _positive_int(
+                (cfg.get("agent") or {}).get("research_fallback_max_tokens")
+            )
+            if fallback_budget is not None:
+                ctx.max_tokens = fallback_budget
             # qwen3 是混合思考模型：开思考会把 token 全用在 reasoning，content 为空。
             ctx.enable_thinking = False
             log.info(
-                "工单 %s 未命中标签路由，命中时效信号「%s」→ 兜底开启 tools + research 模板，model=%s",
-                issue.get("name"), signal, ctx.model,
+                "工单 %s 未命中标签路由，命中时效信号「%s」→ 兜底开启 tools + research 模板，model=%s max_tokens=%s",
+                issue.get("name"), signal, ctx.model, ctx.max_tokens,
             )
             if store is not None:
                 store.log_event(
@@ -166,6 +192,8 @@ def resolve_context(
                     payload={
                         "signal": signal, "prompt": "research",
                         "enable_tools": True, "model": ctx.model or "",
+                        # 键名刻意不含 token：_safe_payload 会脱敏含 token 的键。
+                        "budget": ctx.max_tokens,
                     },
                 )
     return ctx

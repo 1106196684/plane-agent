@@ -111,7 +111,7 @@ class TestFix3ArgsStepBreaker(unittest.TestCase):
 class TestFix4ConfigDefaults(unittest.TestCase):
     EXPECTED = {
         "verify_state_after_write": True,
-        "max_tool_calls": 6,
+        "max_tool_calls": 4,  # MAX-1：工具回填控峰值，6→4
         "max_run_seconds": 900,
         "max_state_mismatches": 2,
         "memory_window": 5,

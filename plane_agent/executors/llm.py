@@ -18,6 +18,36 @@ log = logging.getLogger("plane-agent")
 MAX_TOOL_ROUNDS = 3  # agentic 循环上限，防止模型反复调工具死循环
 
 
+def _collect_usage(data: dict, runtime: dict | None) -> dict:
+    """从 provider 响应提取 token 用量，写入 runtime 并返回事件 payload。
+
+    A3：messages 逐轮累积，prompt_tokens 每轮都可能变大，故取**峰值**而非最后一次；
+    completion_tokens 逐轮累加。字段缺失/非数字时静默跳过，观测不阻断主流程。
+
+    事件 payload 的 key 刻意不含 ``token``：``StateStore._safe_payload`` 会把
+    含 token/key/secret 的 key 脱敏成 ``<hidden>``，直接用 prompt_tokens 会读不到数。
+    """
+    usage = (data or {}).get("usage") or {}
+    if not isinstance(usage, dict):
+        return {}
+    pt, ct = usage.get("prompt_tokens"), usage.get("completion_tokens")
+    prompt = int(pt) if isinstance(pt, (int, float)) and pt > 0 else 0
+    completion = int(ct) if isinstance(ct, (int, float)) and ct > 0 else 0
+    rt = runtime if runtime is not None else {}
+    if prompt:
+        rt["prompt_tokens_peak"] = max(int(rt.get("prompt_tokens_peak") or 0), prompt)
+    if completion:
+        rt["completion_tokens_total"] = int(rt.get("completion_tokens_total") or 0) + completion
+    if not prompt and not completion:
+        return {}
+    return {
+        "stage": "usage",
+        "prompt": prompt,
+        "completion": completion,
+        "peak_prompt": int(rt.get("prompt_tokens_peak") or 0),
+    }
+
+
 # 通用 system prompt（迁移自原 agent_worker 的硬规则，逐字保留约束）
 DEFAULT_SYSTEM = (
     "<!--\n"
@@ -177,6 +207,9 @@ class LLMExecutor(Executor):
                 max_tokens=budget, temperature=temperature,
                 enable_thinking=enable_thinking, **kwargs,
             )
+            payload = _collect_usage(data, runtime)
+            if payload:
+                emit("llm_usage", payload)
             return data["choices"][0]
 
         def emit(kind: str, payload: dict) -> None:

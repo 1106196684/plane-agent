@@ -207,6 +207,7 @@ routes:
 ## 模型路由与显存管理
 
 - **路由优先级**：显式标签路由 > 无标签时效兜底 > 默认。兜底命中时自动开联网、用 research 模板，并切到 `agent.research_fallback_model`（默认 `qwen3.5-4b-uncensored-hauhaucs-aggressive`）。显式标签始终优先——打了"代码"标签的工单即使含时效词也不会被兜底改写。只有默认路径才用 `llm.default_model`。
+- **生成预算按路线分级**：research 路径（显式「调研」标签 + 无标签时效兜底）用 6000 token——`routes[调研].max_tokens` 与 `agent.research_fallback_max_tokens` 分别控制，缺键/空串/非正整数回退全局 `llm.max_tokens`。代码等其它路线仍用全局 1600，翻倍重试兜底照常。理由：混合思考模型 reasoning 会吃掉大部分预算，1600→3200 时正文为 0，6000 实测可正常收尾。
 - **工具调用现状**：兜底与「调研」路由默认已切到 `qwen3.5-4b-uncensored-hauhaucs-aggressive`，本地基准 `tests/bench_toolcall.py` 场景 A 连续 6 次均触发 `web_search`（旧默认 `qwen/qwen3-8b` 为 2/6，已撤回其"可宣称治本"的陈述）。**真机工单 L2 复验尚未完成**，因此仍不宣称问题已结项；未触发工具时继续走 G21-2 的诚实降级（列出该搜的关键词）与 SEQ-4 的 advisory 留痕防编造。历史实测记录见 `CHANGELOG.md` 的 SEQ-5 条目。
 - **8GB 显存装不下两个 7-8B 模型**。gateway 默认只卸载 agent 自己加载过的模型（按 `lms ps` 精确匹配，**不再 `lms unload --all`**），你手动加载的模型不会被误卸。要恢复旧的"全卸"行为可设 `local_model.unload_others_before_load: true`。
 - **资源闸门**：`agent.resource_gate.enabled` 打开后，本机内存/显存不足就整轮延后——不领工单、不加载模型；已排队的 outbox 补发不受影响。`unload_on_busy` 会在忙时顺手卸掉 agent 模型腾地方。
@@ -221,7 +222,7 @@ routes:
 
 - 工具调用能力取决于模型：`qwen3.5-4b-uncensored-hauhaucs-aggressive` 本地基准 6/6 稳定输出 `tool_calls`、拿到结果不编造；旧默认 `qwen/qwen3-8b` 仅 2/6；coder-7b（代码模型）不会用工具，所以只给调研路由开。
 - 没有 key 或搜索失败时，工具返回明确的降级文本，模型会把事实列入「风险与不确定性」而不是编造。
-- 搜索结果按长度截断，保护本地模型有限的上下文。
+- 搜索结果按长度截断，保护本地模型有限的上下文：单次回填上限 `web_search.max_chars=2000`、单次执行最多 `agent.max_tool_calls=4` 次调用（原 4000 / 6）。工具结果逐轮累积在同一段 messages 里，收紧这两项 + 把 `local_model.context_length` 提到 16384（8GB 卡真机加载验证通过），才能容纳 6000 预算。实测 prompt 峰值 4973，`4973+6000=10973 < 16384−1024`，留有余量。
 
 ## 本地命令执行器（安全边界）
 

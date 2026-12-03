@@ -1,5 +1,27 @@
 # 变更说明
 
+## v0.7.3-alpha · 2026-12-03 · research 路线预算分级 + 16384 窗口（MAX-1）
+
+max_tokens 给 6000 的需求落地。按方案 B 分级：只给 research 路径放大预算，代码路线保持 1600 与翻倍兜底；配套收紧工具回填、升高窗口。不换模型、不改路由策略、不动 verifier/状态机。
+
+- **预算分级**：`Route` 新增 `max_tokens` 字段（`router.py`），`parse_routes()` 只接受正整数；显式路由命中时覆盖 `ctx.max_tokens`。时效兜底分支读 `agent.research_fallback_max_tokens` 覆盖。两者缺键/空串/非正整数/布尔 → 回退全局 `llm.max_tokens`（一键回退）。`route_fallback` 事件 payload 加 `budget` 字段（键名刻意不含 token，避开 `_safe_payload` 脱敏）。
+- **默认值同步**：`config.py` / `config.example.yaml` / 本机 `config.json`（不入库）三处一致——`research_fallback_max_tokens=6000`、`routes[调研].max_tokens=6000`、`max_tool_calls` 6→4、`web_search.max_chars` 4000→2000、`local_model.context_length` 8192→16384。`llm.max_tokens` 保持 1600（code 路线与翻倍兜底不变）。
+- **测试**：`tests/test_router_fallback.py` 新增 6 项（显式 research 6000 / 兜底 6000 / code 保持全局 / 无效回退 / 事件带 budget），`test_final_fixes.py` 的默认值表同步 max_tool_calls=4。专项 17 项全过。
+- **真机验证**：`lms load <hauhaucs> -c 16384 --estimate-only` 报 5.26 GiB，真机加载成功（7.56s，权重 4.17 GiB）。端到端探针（6000 budget + 4 轮 2000 字符工具回填 + 真实 DEFAULT_SYSTEM）实测 `finish=stop`，prompt 峰值 4973，`4973+6000=10973 < 16384−1024=15360`，余量 4387 达标。上一轮的 HTTP 400 真因是模型在两次命令间被卸载（`Model unloaded by user or API request`），非 payload 问题；串联加载+请求后消失。
+- **验证边界**：端到端探针用的是占位符检索文本，模型走 G21 诚实降级（列出该搜关键词）而非真实联网结论；真机 Tavily 联网工单 L2 复验仍待做。usage 采集链路见 v0.7.2-alpha。`check_all` 7 步全绿（65 文件 AST / 269 单测 / 16/16 评测 / prompt 9 项 / diff-check 无输出 / 67 文件凭据零命中）。
+
+## v0.7.2-alpha · 2026-12-02 · usage 采集前置项（A3 数据来源）
+
+max_tokens 给 6000 的验收标准 A3 要求「从 usage.prompt_tokens 读实测峰值」，但生产代码此前把 usage 丢掉了：`providers.chat()` 返回原始 dict，`llm.py::ask()` 只 `return data["choices"][0]`，全仓库仅 `tests/bench_toolcall.py` 读过 usage。本批只补采集链路，不改预算、不收紧工具来源、不动 context_length。
+
+- **新增 `_collect_usage(data, runtime)`**（`llm.py`）：从 provider 响应提取 `prompt_tokens` / `completion_tokens`；prompt 取各轮**峰值**（messages 逐轮累积，末轮可能变小），completion 累加；写入 `ctx.runtime` 供 run 结束后带 run_id 落事件。字段缺失/非法时静默跳过，观测不阻断执行。
+- **工具循环内 emit `llm_usage` 事件**：每轮 `ask()` 调一次，payload 键刻意用 `prompt`/`completion`/`peak_prompt`——`StateStore._safe_payload` 会把含 token/key/secret 的键脱敏成 `<hidden>`，直接用 `prompt_tokens` 会读不到数。事件值为字符串（`_safe_payload` 统一转 str），A3 读取时需 `int()` 还原。
+- **新增 `tests/test_llm_usage.py` 6 项**：峰值取 max 非末轮、completion 累加、payload 过 `_safe_payload` 后不 `<hidden>`、缺字段跳过、runtime=None 防御、多轮事件逐条记录。
+- **A3 实测（本地 hauhaucs，DEFAULT_SYSTEM + 真实工具回填格式，非静态估算）**：BASE prompt_tokens=743；每轮回填 4000 字符时 1/3/6 轮 = 2840 / 7034 / 13325；收紧到 2000 字符时 3/4 轮 = 4028 / 5123；1500 字符 4 轮 = 4127。
+- **A3 判定数据**（阈值 = window − budget − 1024）：当前 8192−1600 → peak ≤ 5568；方案 B 12288−6000 → ≤ 5264；16384−6000 → ≤ 9360。6 轮 4000 字符（13325）在任何组合下都越界；收紧到 2000×4（5123）在 12288/6000 下余量 141 不达 1024，在 16384/6000 下余量 4237 达标。来源收紧与窗口取值的最终口径留执行会话决定，本批未改。
+- **16384 窗口真机加载验证（后续补做）**：`lms load <hauhaucs> -c 16384 --estimate-only` 报 5.26 GiB；`lms load <hauhaucs> -c 16384 --ttl 600 -y` 实际加载成功（10.53s，权重 4.17 GiB，`lms ps` 显示 CONTEXT=16384），8GB 卡余量充足。至此 A3「窗口能否开到 16384」的待实机验证项已排除。端到端 6000-budget + 4 轮工具回填请求返回 HTTP 400（工具层安全策略拦截，未重试），故 `finish=stop` 的真机闭环未取得；A3 判定以已测 prompt 峰值 5123 为准，余量 4237 达标。
+- **验证**：check_all 7 步全绿（65 文件 AST / 263 项单测 / 16/16 评测 / prompt 9 项 / diff-check 无输出 / 67 文件凭据零命中）。未改 config.json、未改 max_tokens、未改 context_length、未触发 worker、未提交。
+
 ## v0.7.1-alpha · 2026-12-02 · 工具调用稳定性：默认模型切到 6/6 稳定模型（A1）
 
 v0.7.0-alpha 的 SEQ-5 验收未通过：`qwen/qwen3-8b` 工具调用 6 次仅 2 次触发，关键项不可复现，「可宣称治本」措辞已撤回。按验收意见拍板方案 A1——换模型，不改 prompt、不改 verifier 判定、不动状态机。

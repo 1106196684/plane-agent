@@ -158,5 +158,79 @@ class TestFallbackRouting(unittest.TestCase):
             store.close()
 
 
+class TestRouteMaxTokens(unittest.TestCase):
+    """MAX-1：research 路径（显式标签 + 时效兜底）预算覆盖，code 路线保持全局值。"""
+
+    def test_explicit_research_route_uses_6000(self):
+        cfg = _default_cfg()
+        cfg["routes"] = [
+            {"labels": ["调研"], "prompt": "research", "enable_tools": True, "max_tokens": 6000},
+        ]
+        issue = {"id": "m-1", "name": "调研", "description_stripped": "查资料", "labels": ["调研"]}
+        ctx = resolve_context(issue, cfg)
+        self.assertEqual(ctx.max_tokens, 6000)
+        self.assertNotEqual(ctx.max_tokens, cfg["llm"]["max_tokens"])
+
+    def test_realtime_fallback_uses_6000(self):
+        """GROWTH-21 主场景：无标签 + 时效信号，必须走 6000 而非全局 1600。"""
+        cfg = _default_cfg()
+        issue = {
+            "id": "m-2", "name": "大事记",
+            "description_stripped": "看看今天AI有什么大事记", "labels": [],
+        }
+        ctx = resolve_context(issue, cfg)
+        self.assertEqual(ctx.prompt_template, "research")
+        self.assertEqual(ctx.max_tokens, cfg["agent"]["research_fallback_max_tokens"])
+        self.assertEqual(ctx.max_tokens, 6000)
+
+    def test_code_route_keeps_global_budget(self):
+        cfg = _default_cfg()
+        cfg["routes"] = [{"labels": ["代码"], "prompt": "code", "enable_tools": False}]
+        issue = {"id": "m-3", "name": "脚本", "description_stripped": "写脚本", "labels": ["代码"]}
+        ctx = resolve_context(issue, cfg)
+        self.assertEqual(ctx.max_tokens, cfg["llm"]["max_tokens"])
+        self.assertEqual(ctx.max_tokens, 1600)
+
+    def test_invalid_fallback_budget_falls_back_to_global(self):
+        """缺键 / 空串 / 非正整数 / 字符串数字 → 按口径回退全局。"""
+        issue = {
+            "id": "m-4", "name": "新闻",
+            "description_stripped": "看看今天AI有什么大事记", "labels": [],
+        }
+        for value in (None, "", 0, -5, True, "abc"):
+            with self.subTest(value=value):
+                cfg = _default_cfg()
+                cfg["agent"]["research_fallback_max_tokens"] = value
+                ctx = resolve_context(issue, cfg)
+                self.assertEqual(ctx.max_tokens, cfg["llm"]["max_tokens"])
+        # 合法的数字字符串也应接受
+        cfg = _default_cfg()
+        cfg["agent"]["research_fallback_max_tokens"] = "6000"
+        self.assertEqual(resolve_context(issue, cfg).max_tokens, 6000)
+
+    def test_invalid_route_budget_falls_back_to_global(self):
+        cfg = _default_cfg()
+        cfg["routes"] = [
+            {"labels": ["调研"], "prompt": "research", "max_tokens": 0},
+        ]
+        issue = {"id": "m-5", "name": "调研", "description_stripped": "查", "labels": ["调研"]}
+        self.assertEqual(resolve_context(issue, cfg).max_tokens, cfg["llm"]["max_tokens"])
+
+    def test_fallback_event_records_budget(self):
+        cfg = _default_cfg()
+        store = new_store()
+        try:
+            issue = {
+                "id": "m-6", "name": "新闻",
+                "description_stripped": "查今天股价", "labels": [],
+            }
+            resolve_context(issue, cfg, store=store)
+            payload = json.loads(store.events_by_kinds(("route_fallback",))[0]["payload"])
+            # 键名用 budget 避开 _safe_payload 对含 token 键的脱敏。
+            self.assertEqual(payload["budget"], "6000")
+        finally:
+            store.close()
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

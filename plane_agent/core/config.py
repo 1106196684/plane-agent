@@ -70,7 +70,8 @@ def _default_cfg() -> dict:
             "heartbeat_seconds": 60,
             # ---- 第三轮 OPT-2/3/5/6（与 config.example.yaml 逐项一致）----
             "verify_state_after_write": True,
-            "max_tool_calls": 6,
+            # MAX-1：工具回填逐轮累积，收紧单次调用上限控峰值（原 6）。
+            "max_tool_calls": 4,
             "max_run_seconds": 900,
             "max_state_mismatches": 2,
             "memory_window": 5,
@@ -84,6 +85,10 @@ def _default_cfg() -> dict:
             # 非空字符串 → 覆盖 llm.default_model；空串 / 缺键 / 非字符串 → 维持旧行为（可一键回退）。
             # 工具调用稳定性：默认改为复测 6/6 稳定的模型；旧值 qwen/qwen3-8b 复测仅 2/6。
             "research_fallback_model": "qwen3.5-4b-uncensored-hauhaucs-aggressive",
+            # MAX-1：时效兜底路径（GROWTH-21 主场景）的生成预算。
+            # 混合思考模型 reasoning 吃掉大部分预算，1600→3200 时正文为 0；6000 实测可正常收尾。
+            # 缺键 / 空串 / 非正整数 → 回退全局 llm.max_tokens（一键回退）。
+            "research_fallback_max_tokens": 6000,
             # ---- 跨 run 重复结论评论抑制（G21-4）----
             # 最近 N 条结论评论指纹相同则不再发新评论；0 = 关闭抑制。
             "repeat_comment_window": 3,
@@ -108,7 +113,8 @@ def _default_cfg() -> dict:
         "local_model": {
             "enabled": True,
             "lms_bin": "",
-            "context_length": 8192,
+            # MAX-1：16384 真机加载验证通过（权重 4.17 GiB，8GB 卡可加载）。
+            "context_length": 16384,
             "parallel": 1,
             "ttl_seconds": 900,
             "gpu": "max",
@@ -133,7 +139,8 @@ def _default_cfg() -> dict:
             "search_depth": "basic",
             "max_results": 5,
             "result_chars": 500,
-            "max_chars": 4000,
+            # MAX-1：单次回填上限 4000→2000，配合 4 次调用把 prompt 峰值压在窗口内。
+            "max_chars": 2000,
         },
         "routes": [],
     }
