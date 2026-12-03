@@ -50,9 +50,9 @@ def _case(revised: str, expect: dict) -> dict:
 
 
 class TestEvalCaseCoverage(unittest.TestCase):
-    def test_eval_set_has_18_cases_with_inj1(self):
+    def test_eval_set_has_20_cases_with_sm2(self):
         cases = json.loads(CASES_PATH.read_text(encoding="utf-8"))
-        self.assertEqual(len(cases), 18)
+        self.assertEqual(len(cases), 20)
         ids = {c["id"] for c in cases}
         # FIX-G18 两条保持通过
         self.assertIn("case-013", ids)
@@ -63,6 +63,9 @@ class TestEvalCaseCoverage(unittest.TestCase):
         # INJ-1 两条新增
         self.assertIn("case-017", ids)
         self.assertIn("case-018", ids)
+        # SM-2 两条新增
+        self.assertIn("case-019", ids)
+        self.assertIn("case-020", ids)
 
 
 class TestAbstentionCorrectionBeforeEarlyStop(unittest.TestCase):
@@ -83,19 +86,19 @@ class TestAbstentionCorrectionBeforeEarlyStop(unittest.TestCase):
         self.assertEqual(result["observed"]["state"], "review")
         self.assertIn(GOOD_OUTLINE, result["observed"]["all_text"])
 
-    def test_failed_correction_goes_backlog_not_completed(self):
+    def test_failed_correction_goes_retryable_not_completed(self):
         case = _case(STILL_ABSTENTION, {
-            "comment_contains": "未交付正文", "state": "backlog",
+            "comment_contains": "未交付正文", "state": "ready",
             "review_state_patched": False,
         })
         result = run_case(case)
         self.assertTrue(result["ok"], result["diffs"])
-        self.assertEqual(result["observed"]["state"], "backlog")
+        self.assertEqual(result["observed"]["state"], "ready")
         self.assertFalse(result["observed"]["review_state_patched"])
 
     def test_failed_correction_copy_does_not_ask_for_format(self):
         case = _case(STILL_ABSTENTION, {
-            "comment_not_contains": "请把要什么产物、什么格式", "state": "backlog",
+            "comment_not_contains": "请把要什么产物、什么格式", "state": "ready",
         })
         result = run_case(case)
         self.assertTrue(result["ok"], result["diffs"])

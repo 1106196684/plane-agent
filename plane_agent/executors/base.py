@@ -4,7 +4,7 @@
 「标签 X → 这个 executor + 模型 + prompt」。主程序零改动。
 
 一个 Executor 接收一条工单，返回一段 Markdown 文本作为交付物。
-失败时抛异常，worker 会退回 Backlog 并留注释。
+失败时抛异常，worker 会按状态流转真值表退回可重试态（闸门下为 Ready for AI）并留注释。
 """
 
 from __future__ import annotations

@@ -104,9 +104,19 @@ def description_problem(issue: dict) -> str:
     return ""
 
 
-def result_problem(output: str) -> str:
-    """抓「模型把工单原样回显」这种失败模式，别急着标完成。"""
+def result_problem(output: str, *, has_search_capability: bool = True) -> str:
+    """抓「模型把工单原样回显」这种失败模式，别急着标完成。
+
+    SM-2：无联网能力时，纯"无法核实/需要检索"元陈述也判未交付，与
+    verifier.no_substantive_delivery 口径一致（B4）。默认 True 保持既有调用。
+    """
+    from .verifier import _has_substantive_delivery
+
     body = "\n".join(line for line in output.splitlines() if not line.strip().startswith("待确认"))
     if len(re.sub(r"\s", "", body)) < 20:
         return "too_short"
+    # SM-2/B4：够长但纯元陈述（无结论/数据/产物）→ no_substantive_delivery，
+    # 与 verify_output 的语义 finding 同口径。短文本仍归 too_short 不误伤 case-003。
+    if not has_search_capability and not _has_substantive_delivery(output):
+        return "no_substantive_delivery"
     return ""

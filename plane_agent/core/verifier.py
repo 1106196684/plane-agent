@@ -16,6 +16,8 @@ ALLOWED_CODES = {
     "unresolved_placeholder", "forbidden_clarification",
     # SEQ-4：时效任务 0 次 web_search 却写了来源引用 → 只标记供人工复核，不判失败。
     "missing_search_evidence",
+    # SM-2：无联网能力的 default 路径产出纯"无法核实/需要检索关键词"元陈述 → 未交付。
+    "no_substantive_delivery",
 }
 
 
@@ -57,6 +59,12 @@ _NO_FORMAT_LIMIT_RE = re.compile(
 )
 # 纯弃答/澄清请求的句式——命中即视为"在问问题"而非"在交付"
 _CLARIFY_PATTERNS = ("请确认", "请提供", "需要提供", "请说明", "请告诉我")
+# SM-2：陈述式弃答的元陈述句式——无前缀无问句也能骗过 _is_pure_abstention 与 too_short。
+# GROWTH-24 run26："无法核实实时信息。需要检索的具体关键词包括：X、Y、Z。"
+_SUBSTANTIVE_META_RE = re.compile(
+    r"(无法核实|未能核实|待核实|需要检索|需检索|需要联网|建议提供|建议先提供)",
+    re.I,
+)
 
 
 def _description(issue: dict) -> str:
@@ -95,6 +103,25 @@ def _is_pure_abstention(text: str) -> bool:
     return len(re.sub(r"\s", "", "\n".join(substantive))) < 20
 
 
+def _has_substantive_delivery(text: str) -> bool:
+    """SM-2：剔除元陈述行后是否仍有实质交付内容。
+
+    元陈述 = 只说"无法核实/需要检索/建议提供"的方法论语句，不含结论、
+    数据、产物清单。GROWTH-24 run26 的"无法核实实时信息。需要检索的
+    具体关键词包括：X、Y、Z。"整行命中元陈述，剔除后正文为 0。
+    正文完整 + 末尾非空待确认附注不会误判——待确认行本就不参与判定。
+    """
+    kept: list[str] = []
+    for ln in (text or "").splitlines():
+        s = ln.strip()
+        if not s or s.startswith("待确认"):
+            continue
+        if _SUBSTANTIVE_META_RE.search(s):
+            continue
+        kept.append(s)
+    return len(re.sub(r"\s", "", "\n".join(kept))) >= 20
+
+
 def _expected_count(desc: str) -> int | None:
     """从描述里抽"要 N 条"的期望条数；没写返回 None。"""
     for m in _COUNT_RE.finditer(desc):
@@ -110,8 +137,15 @@ def _expected_count(desc: str) -> int | None:
     return None
 
 
-def verify_output(issue: dict, output: str) -> list[Finding]:
-    """对产出做确定性校验；返回问题列表（空 = 通过）。"""
+def verify_output(
+    issue: dict, output: str, *, has_search_capability: bool = True
+) -> list[Finding]:
+    """对产出做确定性校验；返回问题列表（空 = 通过）。
+
+    has_search_capability=False 时启用 SM-2 语义判据：无联网能力却只产出
+    "无法核实/需要检索关键词"元陈述 → no_substantive_delivery。
+    默认 True 保持既有调用方（含 case-015 research 降级）行为不变。
+    """
     findings: list[Finding] = []
     text = output or ""
     compact = re.sub(r"\s", "", text)
@@ -171,6 +205,23 @@ def verify_output(issue: dict, output: str) -> list[Finding]:
             "forbidden_clarification",
             "工单已明确不限制格式/风格，但产出仍在要求补充格式或风格细节。",
             "应按合理假设直接产出完整成品，不得用待确认替代正文",
+        ))
+
+    # 7) SM-2：无联网能力却只产出陈述式弃答（元陈述），没有实质交付。
+    #    与 case-015 的合法降级区别在能力维度：那条走 research 有工具，
+    #    由调用方传 has_search_capability=True 豁免；这里默认 True 不影响既有调用。
+    body_chars_for_sm2 = len(re.sub(r"\s", "", "\n".join(
+        ln for ln in text.splitlines() if "待确认" not in ln
+    )))
+    if (
+        not has_search_capability
+        and body_chars_for_sm2 >= 20
+        and not _has_substantive_delivery(text)
+    ):
+        findings.append(Finding(
+            "no_substantive_delivery",
+            "本次执行没有联网工具，产出却只是「无法核实/需要检索」的元陈述，未交付实质内容。",
+            "需给出可执行结论/数据/产物，或说明受限于工具能力无法完成",
         ))
 
     return findings

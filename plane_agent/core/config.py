@@ -59,7 +59,7 @@ def _default_cfg() -> dict:
             "poll_seconds": 15,
             "reply_comments": True,
             # 租约超时：工单停在 developing 超过这个分钟数就判定 worker 崩溃，
-            # 自动退回 Backlog 重跑。应设为大于单条工单最长执行时间。
+            # 自动退回可重试状态重跑（闸门下是 Ready for AI）。应设为大于单条工单最长执行时间。
             "lease_timeout_minutes": 30,
             # ---- 人工状态闸门（REQ-3）----
             # true = 只有工单状态名 == ready_state 才领取；false = 退回旧行为（指派即跑）。

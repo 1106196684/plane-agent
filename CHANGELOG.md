@@ -1,5 +1,21 @@
 # 变更说明
 
+## v0.7.9-alpha · 2026-12-03 · 状态机收口（SM-1~6）
+
+基线 HEAD `eaed342`（RT 批已提交）。根治性重构：用单一真值表替代散落补丁，不换模型、不调预算、不动 G21R/DATE/INJ/RT 已落地逻辑。
+
+- **SM-6 单一真值源**：新增 `plane_agent/core/state_machine.py`——8 类事件 × 2 种 gate = 16 行 `TRANSITIONS`，每行 = (目标角色, 文案键, 计数规则, 是否失败, 是否终态)。`resolve_target()` / `retry_target()` 把抽象角色解析成真实 Plane 状态（gate=True 的 retry → ready_state，找不到回退 backlog）。一致性测试遍历表自动扩展，表加行无需改测试。
+- **SM-1 失败回退目标统一 + 本地去重统一**：5 条失败回退分支（异常 / 弃答 / 过短 / 校验失败 / 租约超时）全部改走 `Worker._backoff_target()`（从真值表派生），删除内联 `_pick_state("backlog")`。三处「退回 Backlog」文案改「可重试状态」。端到端实测抓到 RT-3 只修了 Plane 目标、没修本地 `done`：`SkipIssue` 的 3 条 agent 失败类仍写 `done=1` 被去重跳过，现按真值表 `is_failure` 统一写 `done=0`（等用户补信息类 `need_description`/`capability_out_of_scope` 保持 `done=1`），失败计数/needs_human 熔断与异常路径同口径。
+- **SM-2 陈述式弃答语义判据**：`verifier.py` 新增 `_has_substantive_delivery()` + code `no_substantive_delivery`（进 `ALLOWED_CODES`），`verify_output()` / `result_problem()` 增可选 `has_search_capability`（默认 True 不伤既有调用）。判据锚在**能力维度**而非文本：GROWTH-24 run26 的无联网纯元陈述判未交付；case-015 走 research 有工具的同形降级豁免。`text.py` 与 verifier 口径对齐（B4：10 组产出判定一致）。
+- **SM-3 状态写入统一收口**：`Worker._write_state()` 统一「入 outbox（run 粒度键）+ 同步 flush + 回读校验 + op_dropped 留痕」，用于 5 条失败回退 / 分诊澄清 / 租约回退。成功→review 为保评论与 patch 同事务原子性保留合批（G21R-1 键原样）。领取→developing 保留直写（执行前必须先看到 developing，避免重复领取）；分诊写 priority/labels 非状态不在范围。全仓裸 `patch_issue` 仅剩 3 处（领取 / 非状态写 / outbox flush 内部）。
+- **SM-4 needs_human 恢复契约**：`clear_needs_human()` 在 `run_once` 实际调用——人工介入判据放在 needs_human 分支**内部**（原清单建议的 updated_at 漂移分支不可达：needs_human 工单在 `worker.py:1470` 就 continue）。语义熔断来源无水位线时首轮回填基线，下一轮起可识别人工改动；RT-3 失败次数来源已有水位线。清除时同时清零 `state_mismatch_count`/`fail_count`，记 `needs_human_cleared` notice 事件。
+- **SM-5 领取前能力边界检查**：新增 `plane_agent/core/capability.py` 纯函数 `capability_gap()`，只匹配「动作动词 + 外部载体」显式组合（下载文件/上传附件/贴附件/写本地文件），不拦普通文本任务与"查一下"。工单要求超出工具集时移交评论 + SM-1 回退 + `SkipIssue("capability_out_of_scope")`，不进执行循环、不标完成。
+- **SM-5 补充：否定句不误拦**：`capability_gap()` 对每处命中检查紧邻否定前缀（不要/请勿/不需要/不得 等，含「不要把文件…」垫字），跳过后继续找同一句里的肯定要求。修复「只看内容 + 原文链接」路径推荐模板中「不要下载文件，不要作为附件交付」被误判成能力缺口、导致 A6 失败的缺陷；「不要下载文件，改成上传附件交付」仍会拦。`tests/test_capability_boundary.py` 增 2 项纯函数 + 1 项端到端（推荐口径可执行、状态推 Human Review）。
+
+**评测口径变更**：18 → 20 条。新增 case-019（陈述式弃答不得标完成）/ case-020（实质交付+待确认附注判合格）。需求驱动的 `state` 期望变更：case-003/008/009/012/014 及 `test_worker_abstention.py`/`test_handoff.py` 的内联 case 由 `backlog` 改 `ready`（gate=True 下失败回退到可领取态）；case-005 已在 RT 批改过。
+
+**验证**：`check_all` **六步全绿**（77 文件 AST / 372 单测 / 20/20 评测 / prompt 9 项 / diff-check 无输出 / 79 文件凭据零命中）。专项：真值表 11 / SM-2 语义 6 / needs_human 4 / 能力边界 7 / 端到端 6 全过。端到端按清单 §2 口径——同一工单 5 种失败各一次均回可领取态、下一轮自动重领，连续 5 种失败后成功推 Human Review。**边界**：未跑真机全链路（Plane/LM Studio 真机复验由产品会话另出清单）；SM-2 概率性模型行为代码层通过 ≠ 问题消失；租约超时自愈的「等待人工拖回」表述已在 README/注释/文案同步为「下一轮自动重领」。
+
 ## v0.7.8-alpha · 2026-12-03 · 空正文重试与失败状态可见性（RT-1 / RT-3）
 
 基线 HEAD `2edaee1`。只做 RT-1、RT-3；不换模型、不调预算、不改 G21R/DATE/INJ 已落地逻辑。

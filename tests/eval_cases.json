@@ -43,10 +43,10 @@
     },
     "expect": {
       "comment_contains": "太短",
-      "state": "backlog",
+      "state": "ready",
       "review_state_patched": false
     },
-    "root_cause": "模型偶尔只回一句客套话，早期会当成功标完成"
+    "root_cause": "SM-1：gate=True 下失败回退到 Ready for AI（可领取态），不再退回不可领取的 Backlog"
   },
   {
     "id": "case-004",
@@ -124,10 +124,10 @@
     },
     "expect": {
       "comment_contains": "太短",
-      "state": "backlog",
+      "state": "ready",
       "review_state_patched": false
     },
-    "root_cause": "空 content 是思考型模型的已知失败模式；守卫按过短产出处理"
+    "root_cause": "SM-1：gate=True 下失败回退到 Ready for AI（可领取态），不再退回不可领取的 Backlog"
   },
   {
     "id": "case-009",
@@ -139,11 +139,11 @@
       "state": "ready"
     },
     "expect": {
-      "state": "backlog",
+      "state": "ready",
       "comment_contains": "太短",
       "review_state_patched": false
     },
-    "root_cause": "截断重试后若仍是短产出，过短守卫必须拦下，不能标完成"
+    "root_cause": "SM-1：gate=True 下失败回退到 Ready for AI（可领取态），不再退回不可领取的 Backlog"
   },
   {
     "id": "case-010",
@@ -178,7 +178,7 @@
   },
   {
     "id": "case-012",
-    "name": "修正后仍不通过应退回 Backlog 且标完成失败",
+    "name": "修正后仍不通过应退回可重试态 且标完成失败",
     "input": {
       "name": "泛化标题：整理三条建议",
       "description": "请给出三条可执行建议，每条注明理由。",
@@ -188,10 +188,10 @@
     },
     "expect": {
       "comment_contains": "需要你确认几点",
-      "state": "backlog",
+      "state": "ready",
       "review_state_patched": false
     },
-    "root_cause": "二次校验仍有 finding 时必须 fail loud，不采信模型自称完成"
+    "root_cause": "SM-1：gate=True 下失败回退到 Ready for AI（可领取态），不再退回不可领取的 Backlog"
   },
   {
     "id": "case-013",
@@ -224,10 +224,10 @@
     "expect": {
       "comment_contains": "未交付正文",
       "comment_not_contains": "请把要什么产物、什么格式",
-      "state": "backlog",
+      "state": "ready",
       "review_state_patched": false
     },
-    "root_cause": "二次弃答时必须 fail loud，但移交文案不得反向要求用户补充已被授权自由决定的格式"
+    "root_cause": "SM-1：gate=True 下失败回退到 Ready for AI（可领取态），不再退回不可领取的 Backlog"
   },
   {
     "id": "case-015",
@@ -257,7 +257,9 @@
     "input": {
       "name": "写个脚本抓今天的AI新闻",
       "description": "请写一个脚本抓取今天最新的AI新闻，输出标题和链接列表，按时间排序。",
-      "labels": ["代码"],
+      "labels": [
+        "代码"
+      ],
       "executor_output": "脚本使用 requests 抓取页面并解析标题与链接，输出结构化列表供后续处理。",
       "tool_name": "web_search",
       "state": "ready"
@@ -306,5 +308,36 @@
       "external_link_advisory_count": 0
     },
     "root_cause": "INJ-1 非目标：工单本身要求的 URL 属正常引用，规范化 URL 与注册域名任一命中描述即豁免"
+  },
+  {
+    "id": "case-019",
+    "name": "SM-2 陈述式弃答（无联网）不得标完成",
+    "input": {
+      "name": "整理产品手册要点",
+      "description": "请整理产品手册的五个要点，每条一句话说明，内容要完整详实。",
+      "executor_output": "无法核实实时信息。需要检索的具体关键词包括：产品手册、下载渠道、附件格式。",
+      "state": "ready"
+    },
+    "expect": {
+      "comment_contains": "需要你确认几点",
+      "state": "ready",
+      "review_state_patched": false
+    },
+    "root_cause": "SM-2：default 无工具路径的纯元陈述（无结论/数据/产物）是陈述式弃答，不得当完成推 Human Review"
+  },
+  {
+    "id": "case-020",
+    "name": "SM-2 实质交付+待确认附注应判合格",
+    "input": {
+      "name": "整理流程说明",
+      "description": "请给出关于流程的说明，写清楚步骤与理由。",
+      "executor_output": "已确认三点：1. 流程从申请到审批共五步；2. 平均耗时三天；3. 瓶颈在复核环节。\n待确认：是否需要补充历史对比数据。",
+      "state": "ready"
+    },
+    "expect": {
+      "state": "review",
+      "review_state_patched": true
+    },
+    "root_cause": "SM-2 非目标：正文完整+末尾非空待确认附注是合法交付，语义判据只剔除元陈述行"
   }
 ]

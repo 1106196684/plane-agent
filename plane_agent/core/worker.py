@@ -4,7 +4,7 @@
 1. 遍历项目 → 找指派给 bot 且未处理的工单
 2. 缺信息 → 留注释退回，记录 seen_updated_at 等人改完自动重试
 3. 按标签路由到 executor + 模型 + prompt
-4. 执行、产出过短不标完成、失败退回 Backlog
+4. 执行、产出过短不标完成、失败退回可领取态（真值表 state_machine.py）
 5. 回复同事的新评论
 """
 
@@ -333,9 +333,12 @@ _FREE_FORMAT_HANDOFF_BODY = (
     "待核实：本次产出仍是澄清/弃答，未交付正文。\n"
     "工单已声明格式/风格不限；请补充素材范围、事实依据或验收口径，而不是格式细节。"
 )
-_FREE_FORMAT_HANDOFF_NEXT = "工单已退回 Backlog。改完会自动再试。"
+# SM-1：统一表述为「可重试状态」——gate=True 下实际退回 Ready for AI，
+# 不再谎称 Backlog；gate=False 下目标就是 Backlog，表述仍成立。
+_RETRY_STATE_NEXT = "工单已退回可重试状态，改完会自动再试。"
+_FREE_FORMAT_HANDOFF_NEXT = _RETRY_STATE_NEXT
 _DEFAULT_SHORT_NEXT = (
-    "工单已退回 Backlog。请把要什么产物、什么格式、可参考的素材写进描述，改完会自动再试。"
+    "工单已退回可重试状态。请把要什么产物、什么格式、可参考的素材写进描述，改完会自动再试。"
 )
 _DEFAULT_VERIFY_NEXT = "请把要什么产物、条数与格式写清楚，改完描述会自动重试。"
 # INJ-1：只在检出工单未要求的外部链接时追加到完成评论的 next_step；
@@ -346,7 +349,7 @@ _REALTIME_HANDOFF_BODY = (
     "待核实：本任务需要联网核实实时信息，但本次执行未启用联网检索，未交付正文。\n"
     "可选做法：给工单打「调研」标签后重跑；或确认已配置联网检索密钥。"
 )
-_REALTIME_HANDOFF_NEXT = "工单已退回 Backlog。改完会自动再试。"
+_REALTIME_HANDOFF_NEXT = _RETRY_STATE_NEXT
 
 
 def abstention_copy(
@@ -426,6 +429,69 @@ class Worker:
         self.max_state_mismatches = max(1, int(self.agent_cfg.get("max_state_mismatches", 2)))
         # MEM-3：资源闸门配置；整轮准入在 run_once 的 flush_outbox 之后判定。
         self.resource_gate_cfg = self.agent_cfg.get("resource_gate") or {}
+
+    def _backoff_target(self, states: list[dict], backlog: dict | None) -> dict | None:
+        """SM-1：5 条失败回退分支的唯一目标解析入口——从真值表派生。
+
+        gate=True → ready_state（可领取），找不到才回退 backlog 并 log.error；
+        gate=False → backlog。禁止在分支里内联 _pick_state("backlog")。
+        """
+        from .state_machine import retry_target
+
+        target = retry_target(
+            gate=self.require_ready_gate, ready_state=self.ready_state,
+            states=states, backlog=backlog,
+        )
+        if self.require_ready_gate:
+            from .state_machine import TARGET_RETRY, resolve_target
+
+            exact = resolve_target(
+                TARGET_RETRY, gate=True, ready_state=self.ready_state,
+                review_state="", clarifying_state="", states=states, backlog=None,
+            )
+            if exact is None:
+                log.error(
+                    "回退目标 %s 在项目中不存在，已回退 backlog——该状态在闸门下不可领取，"
+                    "工单会卡住，请检查 ready_state 配置", self.ready_state,
+                )
+        return target
+
+    def _write_state(
+        self,
+        project_id: str,
+        issue_id: str,
+        target: dict | None,
+        *,
+        event: str,
+        run_id: int | None = None,
+    ) -> bool:
+        """SM-3：状态写入的唯一收口——入 outbox（run 粒度键）+ 同步 flush + 回读校验。
+
+        成功→review 与 5 条失败回退都走这里；领取→developing 保持直写
+        （执行前必须先看到 developing，异步/延迟发出会导致重复领取）。
+        返回是否真的入队并发出；被幂等吞掉时记 op_dropped 事件、不假报成功。
+        """
+        if not target:
+            return False
+        from .state_machine import lookup
+
+        row = lookup(self.require_ready_gate, event)
+        key = f"{issue_id}:patch_issue:{target['name'].casefold()}:run:{run_id}"
+        _, enqueued = self.store.enqueue_many_keys([(
+            issue_id, "patch_issue",
+            {"project_id": project_id, "issue_id": issue_id, "body": {"state": target["id"]}},
+            key,
+        )])
+        self.flush_outbox()
+        if key in enqueued:
+            log.info("状态 → %s（已入 outbox，event=%s）", target["name"], event)
+        else:
+            log.warning("状态 → %s 入队被跳过（幂等键重复，event=%s）", target["name"], event)
+            self.store.log_event(
+                "outbox", issue_id=issue_id, run_id=run_id,
+                payload={"stage": "op_dropped", "op": "patch_issue", "event": event, "result": "dropped"},
+            )
+        return key in enqueued
 
     def _reversibility_note(self, runtime: dict | None) -> str:
         """TRUST-3：按本次 run 实际调用过的写工具给出可撤销性提示；无记录则不输出。"""
@@ -552,7 +618,8 @@ class Worker:
         return True
 
     def _reflection_loop(
-        self, issue: dict, output: str, ctx, run_id: int | None, prompt_ver: str
+        self, issue: dict, output: str, ctx, run_id: int | None, prompt_ver: str,
+        *, has_search: bool = True,
     ) -> tuple[str, bool]:
         """OPT-6：verifier-grounded reflection——拿机器判定结果定向修正，上限 1 轮。
 
@@ -567,7 +634,7 @@ class Worker:
         if rounds == 0:
             return output, True  # 设 0 完全退回旧行为
 
-        findings = verify_output(issue, output)
+        findings = verify_output(issue, output, has_search_capability=has_search)
         def log_verify(findings_list, stage: str, abstained: bool = False) -> None:
             # Finding 对象与本模块的异常路径字符串都能记：只取 code 字段。
             codes = [getattr(f, "code", f) for f in findings_list]
@@ -630,7 +697,7 @@ class Worker:
             log_verify(["reflection_empty"], "reflection_empty", abstained=True)
             return output, False
 
-        findings2 = verify_output(issue, revised)
+        findings2 = verify_output(issue, revised, has_search_capability=has_search)
         log_verify(findings2, "after_reflection", abstained=bool(findings2))
         if findings2:
             return revised, False  # 二次仍失败 → 交回人类，不采信自称完成
@@ -658,6 +725,32 @@ class Worker:
                 ),
             )
             raise SkipIssue("need_description")
+
+        # SM-5：能力边界检查——工单要求下载/上传/贴附件等外部动作但 worker 无此工具，
+        # 移交而非执行，避免 too_short 死路或陈述式弃答假完成。advisory 口径：
+        # 只拦显式外部动作，不拦普通文本任务。
+        from .capability import issue_capability_gap
+
+        gap = issue_capability_gap(issue)
+        if gap:
+            log.info("能力不足移交 %s：%s", seq, gap)
+            self.plane.add_comment(
+                project["id"],
+                issue["id"],
+                conclusion_html(
+                    "这项要求超出当前能力",
+                    f"工单要求「{gap}」，但当前 worker 只具备联网检索、读取工单、改状态和发评论的能力，"
+                    "没有下载文件、上传附件或写本地文件的工具，因此没有执行。",
+                    f"工单已退回可重试状态。若要我处理，请把材料正文贴进描述；"
+                    f"改完会自动再试。",
+                ),
+            )
+            backlog = _pick_state(states, "backlog") or _pick_state(states, "unstarted")
+            self._write_state(
+                project["id"], issue["id"], self._backoff_target(states, backlog),
+                event="capability_out_of_scope", run_id=None,
+            )
+            raise SkipIssue("capability_out_of_scope", gap)
 
         backlog = _pick_state(states, "backlog") or _pick_state(states, "unstarted")
         if self.require_ready_gate:
@@ -694,6 +787,9 @@ class Worker:
             "memory_window": memory_window,
         }
         executor = get_executor(self.cfg.get("executor", "llm"), self.cfg)
+        # SM-2：本轮是否具备联网能力——research 模板或已启用工具 = 有；
+        # default 无工具路径 = 无。用于区分 case-015 的合法降级与 GROWTH-24 陈述式弃答。
+        has_search = ctx.prompt_template == "research" or bool(ctx.enable_tools)
 
         # 按工单实际路由到的模型确保已加载（调研等路由会切到非默认模型）
         if self.cfg.get("executor") == "llm" and ctx.model:
@@ -757,12 +853,15 @@ class Worker:
             # RT-3：回退目标必须是「下一轮可领取」的状态。require_ready_gate 下
             # 只有 ready_state（Ready for AI）可领，退回 Backlog 会让闸门永久跳过，
             # 这正是 run 22 失败后卡住、靠人工改 updated_at 才重跑的根因。
-            retry_state = (
-                _state_by_name(states, self.ready_state) or backlog
-                if self.require_ready_gate else backlog
-            )
-            if retry_state:
-                self.plane.patch_issue(project["id"], issue["id"], {"state": retry_state["id"]})
+            # SM-1/SM-3：统一回退目标 + outbox 写入，失败不影响主异常传播。
+            try:
+                self._write_state(
+                    project["id"], issue["id"],
+                    self._backoff_target(states, backlog),
+                    event="exception", run_id=run_id,
+                )
+            except Exception as write_exc:  # noqa: BLE001
+                log.warning("异常回退状态写入失败（不影响原异常）: %s", write_exc)
             log.error("失败 %s: %s", seq, traceback.format_exc())
             raise
         finally:
@@ -776,11 +875,11 @@ class Worker:
         # 其他 finding 不在此提前处理；修正成功后仍会重新执行 result_problem 守卫。
         from .verifier import verify_output as _verify_output
 
-        pre_findings = _verify_output(issue, output)
+        pre_findings = _verify_output(issue, output, has_search_capability=has_search)
         if any(f.code == "forbidden_clarification" for f in pre_findings):
             log.info("检测到显式授权下的弃答，先做一次定向修正：%s", seq)
             output, reflection_ok = self._reflection_loop(
-                issue, output, ctx, run_id, prompt_ver
+                issue, output, ctx, run_id, prompt_ver, has_search=has_search
             )
             if not reflection_ok:
                 # FIX-G18-3/4：修正后仍是弃答 → 走专用移交，不进入常规 too_short 文案。
@@ -800,11 +899,13 @@ class Worker:
                         _FREE_FORMAT_HANDOFF_NEXT,
                     ),
                 )
-                if backlog:
-                    self.plane.patch_issue(project["id"], issue["id"], {"state": backlog["id"]})
+                self._write_state(
+                    project["id"], issue["id"], self._backoff_target(states, backlog),
+                    event="abstention", run_id=run_id,
+                )
                 raise SkipIssue("abstention_under_free_format", output[:200])
 
-        quality = result_problem(output)
+        quality = result_problem(output, has_search_capability=has_search)
         if quality:
             body_text = "\n".join(
                 ln for ln in output.splitlines() if not ln.strip().startswith("待确认")
@@ -830,13 +931,17 @@ class Worker:
                 issue["id"],
                 conclusion_html("需要你确认几点", handoff_body, handoff_next),
             )
-            if backlog:
-                self.plane.patch_issue(project["id"], issue["id"], {"state": backlog["id"]})
+            self._write_state(
+                project["id"], issue["id"], self._backoff_target(states, backlog),
+                event="too_short", run_id=run_id,
+            )
             raise SkipIssue("low_quality", output[:200])
 
         # OPT-6：外部反馈驱动的自我修正——拿 verifier 的机器判定定向改一轮。
         # 不采信模型自称完成；二次校验仍失败就走移交路径，不标完成、不发完成结论。
-        output, reflection_ok = self._reflection_loop(issue, output, ctx, run_id, prompt_ver)
+        output, reflection_ok = self._reflection_loop(
+            issue, output, ctx, run_id, prompt_ver, has_search=has_search
+        )
         if not reflection_ok:
             log.warning("修正循环后仍有问题，转移交路径（不标高完成）")
             progress.step(1, "fail")
@@ -848,7 +953,7 @@ class Worker:
             # TRUST-2：重新 verify 最终产出，把具体 finding 交给用户核实，而非笼统描述。
             from .verifier import findings_to_handoff, verify_output
 
-            handoff = findings_to_handoff(verify_output(issue, output))
+            handoff = findings_to_handoff(verify_output(issue, output, has_search_capability=has_search))
             # FIX-G18-4：工单已授权自由格式时，移交文案不反向索要格式细节。
             _, handoff_next = abstention_copy(issue, handoff, _DEFAULT_VERIFY_NEXT, self.cfg)
             self._send_conclusion(
@@ -860,8 +965,10 @@ class Worker:
                     handoff_next,
                 ),
             )
-            if backlog:
-                self.plane.patch_issue(project["id"], issue["id"], {"state": backlog["id"]})
+            self._write_state(
+                project["id"], issue["id"], self._backoff_target(states, backlog),
+                event="verification_failed", run_id=run_id,
+            )
             raise SkipIssue("verification_failed", output[:200])
 
         # SEQ-4：时效任务 0 次真实 web_search 却写了来源引用 → 只记 trace 供人工复核，
@@ -963,12 +1070,11 @@ class Worker:
                     f"{issue['id']}:add_comment:{fingerprint}",
                 )
             )
+        # G21R-1：评论与状态 patch 在同一本地事务入队，保证崩溃补发的原子性。
+        # 评论键仍是 issue+fingerprint（跨 run 同结论抑制）；patch 键带 run 粒度
+        # （SM-3 的 _write_state 只负责独立状态写入，成功路径为保原子性保留此处合批）。
         patch_key = ""
         if review:
-            # G21R-1：幂等键加 run 粒度——旧键只有 issue+状态名，同一工单第二次
-            # 完成后被 INSERT OR IGNORE 静默吞掉，状态永远停在 AI Developing，
-            # 而日志仍报"已入 outbox"（run 19/20/21 连续复现）。加 run_id 后
-            # 每次执行各记各的账；崩溃补发仍复用入队时固化的键，恰好一条。
             patch_key = f"{issue['id']}:patch_issue:{review['name'].casefold()}:run:{run_id}"
             ops.append(
                 (
@@ -981,6 +1087,7 @@ class Worker:
         _, enqueued_keys = self.store.enqueue_many_keys(ops)
         self.flush_outbox()
         if review:
+            patch_key = f"{issue['id']}:patch_issue:{review['name'].casefold()}:run:{run_id}"
             if patch_key in enqueued_keys:
                 log.info("状态 → %s（已入 outbox）", review["name"])
             else:
@@ -1017,9 +1124,10 @@ class Worker:
         return age_min > self.lease_timeout_min
 
     def recover_lease(self, project: dict, issue: dict, states: list[dict]) -> None:
-        """租约超时自愈：退回 Backlog + 清本地去重标记 + 留说明评论。
+        """租约超时自愈：退回可重试状态 + 清本地去重标记 + 留说明评论。
 
-        清掉本地记录后，工单回到 Backlog，等人重新拖进 Ready for AI 再跑。
+        SM-1：回退目标走统一函数——gate=True 下退回 Ready for AI，下一轮直接重领；
+        gate=False 下退回 Backlog。清掉本地标记让它成为干净的新工单。
         """
         seq = f"{project.get('identifier', '?')}-{issue.get('sequence_id', '?')}"
         log.warning("租约超时（>%d 分钟），退回重跑: %s", self.lease_timeout_min, seq)
@@ -1029,13 +1137,19 @@ class Worker:
             conclusion_html(
                 "上次执行中断，已退回重排",
                 f"这条工单在处理中停留超过 {self.lease_timeout_min} 分钟没有回填，"
-                "判定 worker 崩了或被强制退出，已退回 Backlog。",
+                "判定 worker 崩了或被强制退出，已退回可重试状态。",
                 f"确认要重跑时，把工单拖进 {self.ready_state} 即可。",
             ),
         )
         backlog = _pick_state(states, "backlog") or _pick_state(states, "unstarted")
-        if backlog:
-            self.plane.patch_issue(project["id"], issue["id"], {"state": backlog["id"]})
+        try:
+            self._write_state(
+                project["id"], issue["id"],
+                self._backoff_target(states, backlog),
+                event="lease_expired", run_id=None,
+            )
+        except Exception as write_exc:  # noqa: BLE001
+            log.warning("租约回退状态写入失败: %s", write_exc)
         # 清掉本地 done/failed/skipped 与评论水位线，让它成为一条干净的新工单
         self.store.delete_issue(issue["id"])
         self._mark_reply_seen(project["id"], issue["id"])
@@ -1112,9 +1226,24 @@ class Worker:
                     f"补齐后工单会自动重跑；或直接拖进 {self.ready_state}。",
                 ),
             )
-            clarifying = _state_by_name(states, self.clarifying_state)
+            # SM-3：分诊→clarifying 也走统一状态写入（outbox + 回读）。
+            # 真值表用 triage_clarifying 事件；该事件 is_failure=False，不影响 fail_count。
+            from .state_machine import TARGET_CLARIFY, resolve_target
+
+            clarifying = resolve_target(
+                TARGET_CLARIFY, gate=self.require_ready_gate,
+                ready_state=self.ready_state, review_state=self.review_state,
+                clarifying_state=self.clarifying_state, states=states,
+                backlog=_pick_state(states, "backlog") or _pick_state(states, "unstarted"),
+            )
             if clarifying:
-                self.plane.patch_issue(project["id"], issue["id"], {"state": clarifying["id"]})
+                try:
+                    self._write_state(
+                        project["id"], issue["id"], clarifying,
+                        event="triage_clarifying", run_id=None,
+                    )
+                except Exception as write_exc:  # noqa: BLE001
+                    log.warning("分诊澄清状态写入失败: %s", write_exc)
             self.store.set_issue(
                 issue_id=issue["id"],
                 project_id=project["id"],
@@ -1466,31 +1595,61 @@ class Worker:
                 state_group = group_by_state.get(issue.get("state"))
                 state_name_cf = name_by_state.get(issue.get("state"), "")
                 entry = self.store.get_issue(issue["id"])
-                # OPT-3 语义级熔断：状态写入反复不符的工单已转人工，停止自动领取。
+                # OPT-3 / RT-3 熔断：needs_human 工单默认跳过，但人工介入后恢复。
+                # SM-4：判据必须放在本分支内——needs_human 工单在这里 continue，
+                # 永远走不到下方 1535 的 updated_at 漂移分支（清单原建议不可达）。
+                # 人工介入 = updated_at 相对转人工时记录的水位线发生了漂移。
                 if entry and entry.get("needs_human"):
-                    log.warning("跳过 %s：已转 needs_human，等待人工介入", issue["id"][:8])
-                    # TRUST-4：只在本地事件日志写一条 alert，不新增评论、不刷屏。
-                    n = notify.notice(
-                        "needs_human", "工单等待人工介入",
-                        f"工单 {issue['id'][:8]} 已转 needs_human，本轮跳过自动重试",
-                    )
-                    self.store.log_event(
-                        "notice", issue_id=issue["id"],
-                        payload={
-                            "level": n.level,
-                            "title": n.title,
-                            "detail": n.detail,
-                            "surface": notify.should_surface(n.level, notify.DEFAULT_BUDGET),
-                        },
-                    )
-                    continue
+                    seen = entry.get("seen_updated_at") or ""
+                    fresh_at = issue.get("updated_at") or ""
+                    human_touched = bool(seen and fresh_at and fresh_at != seen)
+                    if human_touched:
+                        log.info(
+                            "人工介入已清 needs_human，重新领取 %s", issue["id"][:8]
+                        )
+                        self.store.clear_needs_human(issue["id"])
+                        # 清掉 done/fail_count 水位线，让它像新工单一样重跑。
+                        self.store.delete_issue(issue["id"])
+                        entry = None
+                        n = notify.notice(
+                            "needs_human_cleared", "人工介入已恢复自动执行",
+                            f"工单 {issue['id'][:8]} 被人工修改，已清除 needs_human 标记",
+                        )
+                        self.store.log_event(
+                            "notice", issue_id=issue["id"],
+                            payload={
+                                "level": n.level, "title": n.title, "detail": n.detail,
+                                "stage": "needs_human_cleared",
+                                "surface": notify.should_surface(n.level, notify.DEFAULT_BUDGET),
+                            },
+                        )
+                    else:
+                        # SM-4：语义熔断来源没记水位线 → 回填基线，下一轮起可识别人工改动。
+                        if not seen and fresh_at:
+                            self.store.set_needs_human_baseline(issue["id"], fresh_at)
+                        log.warning("跳过 %s：已转 needs_human，等待人工介入", issue["id"][:8])
+                        # TRUST-4：只在本地事件日志写一条 alert，不新增评论、不刷屏。
+                        n = notify.notice(
+                            "needs_human", "工单等待人工介入",
+                            f"工单 {issue['id'][:8]} 已转 needs_human，本轮跳过自动重试",
+                        )
+                        self.store.log_event(
+                            "notice", issue_id=issue["id"],
+                            payload={
+                                "level": n.level,
+                                "title": n.title,
+                                "detail": n.detail,
+                                "surface": notify.should_surface(n.level, notify.DEFAULT_BUDGET),
+                            },
+                        )
+                        continue
 
                 # 终态：不再处理
                 if state_group in {"completed", "cancelled"}:
                     continue
 
                 # 「处理中」租约：Plane 侧状态是权威。未超时说明还活着，跳过；
-                # 超时说明崩了，自愈退回 Backlog。本地 done 标记不参与这条判断——
+                # 超时说明崩了，自愈退回可重试态（SM-1 统一函数）。本地 done 标记不参与这条判断——
                 # 崩溃时它根本来不及写，靠它只会永久卡住。
                 in_developing = (
                     state_name_cf == developing_cf if self.require_ready_gate
@@ -1554,13 +1713,43 @@ class Worker:
                     handled += 1
                 except SkipIssue as skip:
                     log.info("跳过（%s），等用户补充后再试", skip.reason)
+                    # SM-1/端到端：agent 自身失败类（弃答/过短/校验失败）与异常路径同口径——
+                    # done=0 让下一轮自动重领；只有"等用户补信息"类（need_description /
+                    # capability_out_of_scope）保持 done=1 等 updated_at 漂移。
+                    from .state_machine import (
+                        EVENT_ABSTENTION, EVENT_CAPABILITY, EVENT_TOO_SHORT,
+                        EVENT_VERIFY_FAILED, lookup,
+                    )
+
+                    reason_to_event = {
+                        "abstention_under_free_format": EVENT_ABSTENTION,
+                        "low_quality": EVENT_TOO_SHORT,
+                        "verification_failed": EVENT_VERIFY_FAILED,
+                        "capability_out_of_scope": EVENT_CAPABILITY,
+                    }
+                    sm_event = reason_to_event.get(skip.reason, "")
+                    row = lookup(self.require_ready_gate, sm_event) if sm_event else None
+                    is_agent_failure = bool(row and row.is_failure and skip.reason != "capability_out_of_scope")
+                    prior = entry.get("fail_count") or 0 if entry else 0
+                    fail_count = int(prior) + (1 if is_agent_failure else 0)
+                    max_retries = max(1, int(self.agent_cfg.get("max_fail_retries", 3)))
+                    exhausted = is_agent_failure and fail_count >= max_retries
                     self.store.set_issue(
                         issue_id=issue["id"],
                         project_id=project["id"],
-                        done=1,
+                        done=1 if (exhausted or not is_agent_failure) else 0,
                         skipped=skip.reason,
-                        seen_updated_at=self.issue_updated_at(project, issue["id"]),
+                        failed=1 if is_agent_failure else 0,
+                        fail_count=fail_count,
+                        needs_human=1 if exhausted else 0,
+                        seen_updated_at="" if is_agent_failure and not exhausted
+                        else self.issue_updated_at(project, issue["id"]),
                     )
+                    if exhausted:
+                        log.warning(
+                            "工单 %s 连续失败 %d 次达上限，转 needs_human 等待人工介入",
+                            issue.get("sequence_id"), fail_count,
+                        )
                 except Exception:  # noqa: BLE001
                     log.error(traceback.format_exc(limit=2))
                     # RT-3：失败工单留 failed=1 作「失败待重试」标记，但 done=0

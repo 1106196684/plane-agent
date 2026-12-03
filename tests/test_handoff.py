@@ -74,7 +74,7 @@ class TestHandoffComments(unittest.TestCase):
                 "revised_output": "仍然只有第一条建议这一条内容，没有补齐另外两条建议，理由说明也不够充分。",
                 "state": "ready",
             },
-            "expect": {"state": "backlog", "review_state_patched": False},
+            "expect": {"state": "ready", "review_state_patched": False},
         }
         result = run_case(case)
         self.assertTrue(result["ok"], result["diffs"])
@@ -97,7 +97,7 @@ class TestHandoffComments(unittest.TestCase):
                 "executor_output": "好的",
                 "state": "ready",
             },
-            "expect": {"state": "backlog", "review_state_patched": False},
+            "expect": {"state": "ready", "review_state_patched": False},
         }
         result = run_case(case)
         self.assertTrue(result["ok"], result["diffs"])

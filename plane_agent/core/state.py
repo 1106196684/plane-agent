@@ -312,11 +312,25 @@ class StateStore:
         return bool(row and row[0])
 
     def clear_needs_human(self, issue_id: str) -> None:
-        """人工处理后清除标记，允许重新自动执行。"""
+        """人工处理后清除标记，允许重新自动执行（SM-4：同时清零两个熔断来源的计数）。"""
         with self._write_tx():
             self._conn.execute(
-                "UPDATE issues SET needs_human=0, state_mismatch_count=0 WHERE issue_id = ?",
+                "UPDATE issues SET needs_human=0, state_mismatch_count=0, fail_count=0 "
+                "WHERE issue_id = ?",
                 (issue_id,),
+            )
+
+    def set_needs_human_baseline(self, issue_id: str, updated_at: str) -> None:
+        """SM-4：语义熔断转人工时补记水位线，供人工改动后判断介入。
+
+        语义级熔断（record_state_mismatch）不知道 Plane 的 updated_at，
+        由 worker 首次遇到 needs_human 且无水位线时回填当前值。
+        """
+        with self._write_tx():
+            self._conn.execute(
+                "UPDATE issues SET seen_updated_at = ? "
+                "WHERE issue_id = ? AND (seen_updated_at IS NULL OR seen_updated_at = '')",
+                (updated_at, issue_id),
             )
 
     # ---- runs ----

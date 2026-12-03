@@ -36,7 +36,7 @@
 4. **汇报**：一条**结论评论**收尾（结论 + 正文 + 下一步），过程全走那条原地刷新的进度评论，不刷屏
 5. **交单**：状态改成 `Human Review` 停住——**不自动标 Done**，你验收后自己标；还可以在评论区追问，它会引用回复
 
-中途崩了也没关系——它有租约自愈，`AI Developing` 超时没回填的工单会自动退回 Backlog，等人重新拖进 `Ready for AI` 再干（见"执行中断自愈"一节）。
+中途崩了也没关系——它有租约自愈，`AI Developing` 超时没回填的工单会自动退回 `Ready for AI`（可领取态），下一轮轮询直接重跑，不用人工拖（见"执行中断自愈"一节）。
 
 > 想恢复"指派即自动跑"的旧行为：把 `agent.require_ready_gate` 设为 `false`。
 
@@ -62,7 +62,8 @@ Ready for AI  (人工闸门)
       ▼
 AI Developing  (执行中；进度评论原地刷新)
       ├── 成功 ──► Human Review  (你验收 → 自己标 Done)
-      ├── 崩溃超时 ──► 退回 Backlog  (等人重新拖进 Ready for AI)
+      ├── 崩溃超时 ──► 退回 Ready for AI  (下一轮自动重跑，不用人工拖)
+      ├── 执行失败 ──► 退回 Ready for AI  (自动重试，达上限转 needs_human)
       └── 分诊缺信息 ──► Clarifying  (补齐后自动重跑，需开 triage)
 ```
 
@@ -257,7 +258,7 @@ command_timeout: 900
 
 Plane 侧状态是权威，本地 `state/agent.db` 只是去重与历史记录。领取工单时 PATCH 状态到 `AI Developing`，Plane 会写入 `updated_at` 作为租约起点；执行期间 worker 只发/改进度评论（不动 issue），完成才 PATCH 到 `Human Review` 刷新时间戳。
 
-- 如果 worker 崩溃/被强杀，工单会卡在 `AI Developing`。下一轮轮询发现它停留超过 `lease_timeout_minutes` 且没回填，就发一条说明评论、退回 Backlog、清掉本地去重标记，**等人重新拖进 `Ready for AI` 再执行**。
+- 如果 worker 崩溃/被强杀，工单会卡在 `AI Developing`。下一轮轮询发现它停留超过 `lease_timeout_minutes` 且没回填，就发一条说明评论、退回 `Ready for AI`（闸门关闭时为 Backlog）、清掉本地去重标记，**下一轮轮询直接重领执行，不用人工拖**。
 - 停在 `Human Review` 的工单不会被误判为崩溃——租约只认 `AI Developing` 状态名。
 - 本地 `done` 标记只在可领取阶段防止「用户没改过的需求重复跑」；它不阻塞租约自愈——崩溃时它本就来不及写。
 - 用户手动改了工单描述/状态（`updated_at` 漂移），也会触发重跑，不需要重新指派。
