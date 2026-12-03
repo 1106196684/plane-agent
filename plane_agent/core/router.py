@@ -3,8 +3,10 @@
 规则在 config.yaml 的 routes 里声明，顺序匹配第一条命中的。
 未命中任何规则 → 用 llm.default_model + prompts/default.md（无模板则用内置硬规则）。
 
-G21-1：标签都没命中时，再看描述是否含时效/事实信号词（今天/最新/股价…）。
+G21-1：标签都没命中时，再看「工单标题 + 描述」是否含时效/事实信号词（今天/最新/股价…）。
 命中则补 enable_tools + research 模板，让无标签的时效工单也能联网查证。
+ROUTE-1：默认词表移除「现在/发布/结果」三个宽泛词，避免本地活误判；标题纳入判定
+（只在 router 层拼接，不改 text.py::issue_to_text，它有 8 处复用）。
 SEQ-1：命中时若配置了 agent.research_fallback_model（默认
 qwen3.5-4b-uncensored-hauhaucs-aggressive，具备稳定的 function calling 能力），
 切到该模型；缺键/空串/非字符串维持旧行为
@@ -109,12 +111,14 @@ def research_fallback_patterns(cfg: dict) -> list[str]:
 
 
 def realtime_signal(issue: dict, cfg: dict) -> str:
-    """G21-1：返回工单描述命中的第一个时效信号词；未命中返回空串。
+    """G21-1：返回「工单标题 + 描述」命中的第一个时效信号词；未命中返回空串。
 
     正则集中在这里定义、集中可测，不做语义分类/LLM 判别（8GB 本地模型
     额外一次推理不划算且不可靠）。信号词本身来自配置，允许每个词是正则。
+    ROUTE-2：标题纳入判定（照 triage.py:104 模式在 router 层拼接），
+    不改 text.py::issue_to_text 本体——它被 8 处复用，改了会污染记忆/判重等路径。
     """
-    desc = issue_to_text(issue)
+    desc = f"{issue.get('name', '')} {issue_to_text(issue)}".strip()
     for pattern in research_fallback_patterns(cfg):
         try:
             hit = re.search(pattern, desc, re.I)

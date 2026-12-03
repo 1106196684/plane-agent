@@ -232,5 +232,153 @@ class TestRouteMaxTokens(unittest.TestCase):
             store.close()
 
 
+class TestSignalPrecision(unittest.TestCase):
+    """ROUTE-1/2/3：固化 2026-12-03 只读实测 10 场景，防信号词/文本抽取回退。
+
+    四项断言：model / prompt_template / enable_tools / max_tokens；
+    误判样本额外断言 realtime_signal()==''。
+    """
+
+    def _issue(self, name="", desc="", labels=None):
+        return {
+            "id": "sp-1", "name": name,
+            "description_stripped": desc, "labels": labels or [],
+        }
+
+    def test_01_explicit_research_label(self):
+        """场景 1：显式「调研」标签 → hauhaucs / research / tools / 6000。"""
+        cfg = _default_cfg()
+        cfg["routes"] = [{
+            "labels": ["调研"], "model": cfg["agent"]["research_fallback_model"],
+            "prompt": "research", "enable_tools": True, "max_tokens": 6000,
+        }]
+        issue = self._issue(desc="整理资料", labels=["调研"])
+        ctx = resolve_context(issue, cfg)
+        self.assertEqual(ctx.model, cfg["agent"]["research_fallback_model"])
+        self.assertEqual(ctx.prompt_template, "research")
+        self.assertTrue(ctx.enable_tools)
+        self.assertEqual(ctx.max_tokens, 6000)
+
+    def test_02_explicit_code_label_wins_over_signal(self):
+        """场景 2：显式「代码」+ 描述含时效词 → 仍 code / 1600，signal 可命中但不触发兜底。"""
+        cfg = _default_cfg()
+        cfg["routes"] = [{"labels": ["代码"], "prompt": "code", "enable_tools": False}]
+        issue = self._issue(desc="今天最新发布的版本，写个脚本", labels=["代码"])
+        ctx = resolve_context(issue, cfg)
+        self.assertEqual(ctx.model, cfg["llm"]["default_model"])
+        self.assertEqual(ctx.prompt_template, "code")
+        self.assertFalse(ctx.enable_tools)
+        self.assertEqual(ctx.max_tokens, 1600)
+
+    def test_03_no_label_with_signal_in_description(self):
+        """场景 3：无标签 + 描述含时效词 → hauhaucs / research / tools / 6000。"""
+        cfg = _default_cfg()
+        issue = self._issue(desc="整理今天最新的AI新闻")
+        ctx = resolve_context(issue, cfg)
+        self.assertEqual(ctx.model, cfg["agent"]["research_fallback_model"])
+        self.assertEqual(ctx.prompt_template, "research")
+        self.assertTrue(ctx.enable_tools)
+        self.assertEqual(ctx.max_tokens, 6000)
+
+    def test_04_signal_in_title_only(self):
+        """场景 4（原漏判）：标题「今天的大事记」+ 描述无时效词 → 必须命中兜底。"""
+        cfg = _default_cfg()
+        issue = self._issue(name="今天的大事记", desc="请整理五条")
+        self.assertEqual(realtime_signal(issue, cfg), "今天")
+        ctx = resolve_context(issue, cfg)
+        self.assertEqual(ctx.model, cfg["agent"]["research_fallback_model"])
+        self.assertEqual(ctx.prompt_template, "research")
+        self.assertTrue(ctx.enable_tools)
+        self.assertEqual(ctx.max_tokens, 6000)
+
+    def test_05_broad_word_release_not_a_signal(self):
+        """场景 5（原误判）：「优化现有的发布流程」→ 不命中。"""
+        cfg = _default_cfg()
+        issue = self._issue(desc="优化现有的发布流程")
+        self.assertEqual(realtime_signal(issue, cfg), "")
+        ctx = resolve_context(issue, cfg)
+        self.assertEqual(ctx.model, cfg["llm"]["default_model"])
+        self.assertEqual(ctx.prompt_template, None)
+        self.assertFalse(ctx.enable_tools)
+        self.assertEqual(ctx.max_tokens, 1600)
+
+    def test_06_broad_word_result_not_a_signal(self):
+        """场景 6（原误判）：「把单元测试结果汇总成表格」→ 不命中。"""
+        cfg = _default_cfg()
+        issue = self._issue(desc="把单元测试结果汇总成表格")
+        self.assertEqual(realtime_signal(issue, cfg), "")
+        ctx = resolve_context(issue, cfg)
+        self.assertEqual(ctx.model, cfg["llm"]["default_model"])
+        self.assertEqual(ctx.prompt_template, None)
+        self.assertFalse(ctx.enable_tools)
+        self.assertEqual(ctx.max_tokens, 1600)
+
+    def test_07_broad_word_now_not_a_signal(self):
+        """场景 7（原误判）：「现在的代码结构需要重构」→ 不命中。"""
+        cfg = _default_cfg()
+        issue = self._issue(desc="现在的代码结构需要重构")
+        self.assertEqual(realtime_signal(issue, cfg), "")
+        ctx = resolve_context(issue, cfg)
+        self.assertEqual(ctx.model, cfg["llm"]["default_model"])
+        self.assertEqual(ctx.prompt_template, None)
+        self.assertFalse(ctx.enable_tools)
+        self.assertEqual(ctx.max_tokens, 1600)
+
+    def test_08_no_signal_at_all(self):
+        """场景 8：无信号词 → 默认模型 / 无模板 / 1600。"""
+        cfg = _default_cfg()
+        issue = self._issue(desc="请整理一份通用清单，包含背景与建议")
+        ctx = resolve_context(issue, cfg)
+        self.assertEqual(ctx.model, cfg["llm"]["default_model"])
+        self.assertEqual(ctx.prompt_template, None)
+        self.assertFalse(ctx.enable_tools)
+        self.assertEqual(ctx.max_tokens, 1600)
+
+    def test_09_uppercase_label_case_insensitive(self):
+        """场景 9：标签 RESEARCH（大写）→ 与小写同行为。"""
+        cfg = _default_cfg()
+        cfg["routes"] = [{
+            "labels": ["research"], "model": cfg["agent"]["research_fallback_model"],
+            "prompt": "research", "enable_tools": True, "max_tokens": 6000,
+        }]
+        issue = self._issue(desc="查资料", labels=["RESEARCH"])
+        ctx = resolve_context(issue, cfg)
+        self.assertEqual(ctx.model, cfg["agent"]["research_fallback_model"])
+        self.assertEqual(ctx.prompt_template, "research")
+        self.assertTrue(ctx.enable_tools)
+        self.assertEqual(ctx.max_tokens, 6000)
+
+    def test_10_multi_label_first_route_wins(self):
+        """场景 10：多标签按 routes 顺序命中第一条。"""
+        cfg = _default_cfg()
+        cfg["routes"] = [
+            {"labels": ["调研"], "model": "research-model", "prompt": "research",
+             "enable_tools": True, "max_tokens": 6000},
+            {"labels": ["代码"], "model": "code-model", "prompt": "code",
+             "enable_tools": False},
+        ]
+        issue = self._issue(desc="查资料", labels=["代码", "调研"])
+        ctx = resolve_context(issue, cfg)
+        self.assertEqual(ctx.model, "research-model")
+        self.assertEqual(ctx.prompt_template, "research")
+        self.assertTrue(ctx.enable_tools)
+        self.assertEqual(ctx.max_tokens, 6000)
+
+    def test_11_default_pattern_table_has_11_strong_signals(self):
+        """A1：默认词表 11 项、不含三个宽泛词。"""
+        self.assertEqual(len(DEFAULT_RESEARCH_FALLBACK_PATTERNS), 11)
+        for broad in ("现在", "发布", "结果"):
+            self.assertNotIn(broad, DEFAULT_RESEARCH_FALLBACK_PATTERNS)
+
+    def test_12_combined_regex_configurable(self):
+        """宽泛词可按需用组合正则覆盖（不进默认表）。"""
+        cfg = _default_cfg()
+        cfg["agent"]["research_fallback_patterns"] = [r"(今天|今日)[^。\n]{0,10}发布"]
+        issue = self._issue(desc="今天最新发布的产品")
+        self.assertEqual(realtime_signal(issue, cfg), r"(今天|今日)[^。\n]{0,10}发布")
+        issue2 = self._issue(desc="优化现有的发布流程")
+        self.assertEqual(realtime_signal(issue2, cfg), "")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

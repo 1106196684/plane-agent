@@ -1,5 +1,15 @@
 # 变更说明
 
+## v0.7.5-alpha · 2026-12-03 · 时效兜底路由精准度修正（ROUTE-1~3）
+
+显式标签路由实测 10/10 精准，问题全在无标签时效兜底：宽泛词误命中、标题漏判。本批只修这两类误判，不动显式标签路由、模型切换、预算分级与 NET-1 端点字段。
+
+- **ROUTE-1 收紧默认词表**：`DEFAULT_RESEARCH_FALLBACK_PATTERNS` 从 14 词移除「现在 / 发布 / 结果」三个宽泛词，保留 11 个强信号（今天/今日/最新/近期/近况/新闻/大事记/上市/截至/价格/股价）。理由：这三词单独出现时多为本地活（"发布流程""测试结果""现在的代码"），组合正则作为可选配置写进 `config.example.yaml` 注释，不进默认表。用户 `config.json` 若已配 `research_fallback_patterns` 以配置为准，本批不动它。
+- **ROUTE-2 标题纳入判定**：`realtime_signal()` 的 `desc` 改为「标题 + `issue_to_text(issue)`」拼接（照 `triage.py:104` 模式），只在 router 层做，不改 `text.py::issue_to_text()` 本体（8 处复用，避免污染记忆压缩/判重/工单注入）。`route_fallback` 事件 payload 不变，仍只记命中的 pattern 字符串。
+- **ROUTE-3 回归固化**：`tests/test_router_fallback.py` 新增 `TestSignalPrecision` 12 项——清单 §0.1 的 10 场景逐项断言 model/template/tools/max_tokens，误判样本额外断言 `realtime_signal()==''`；另加默认词表 11 项与组合正则可配置两项。原 17 项断言未删改。
+
+**验证**：路由专项 29 项全过；`check_all` 7 步全绿（66 文件 AST / 300 单测 / 16/16 评测 / prompt 9 项 / diff-check 无输出 / 68 文件凭据零命中）。`git diff plane_agent/core/text.py` 无输出；`router.py` 改动限于模块 docstring 与 `realtime_signal()`。NET 批端点字段、MAX-1 预算分级未动。
+
 ## v0.7.4-alpha · 2026-12-03 · DeepSeek 云端接入（NET-1~7）
 
 模型与搜索可选走 DeepSeek 云端；本地治理壳（verifier / outbox / memory / 状态机）不动。默认仍全本地，不配云端字段时行为与改造前逐字一致。
@@ -14,7 +24,14 @@
 
 **三个配置口径（清单 §4，执行会话已定）**：① 接入范围按 `[假设-A]`——支持按路由切端点，但默认不启用，只调研/兜底路径可在配置后走云端，常规与代码路径保持本地；② 模型 key 落 `providers.deepseek_api_key`（环境变量 `DEEPSEEK_API_KEY` 注入），不复用 `llm.api_key`（后者是本地 `lm-studio` 占位）；③ 搜索 key 与模型 key 分字段（`web_search.deepseek_api_key` vs `providers.deepseek_api_key`），便于分别轮换。真实 `config.json` 未切云端（无 key 时切会导致调研工单失败），README 写明一键启用步骤。
 
-**验证**：`check_all` 7 步全绿（66 文件 AST / 288 单测 / 16/16 评测 / prompt 9 项 / diff-check 无输出 / 68 文件凭据零命中）。**未做真机云端冒烟**（需真实 key，清单 §1 NET-7 约定由用户本人执行）；`deepseek-flash` 对 tools 的支持与 `/v1/tools/search` 前缀以真机 `GET /models` 回读为准，不宣称已在生产验证。
+**验证**：`check_all` 7 步全绿（66 文件 AST / 288 单测 / 16/16 评测 / prompt 9 项 / diff-check 无输出 / 68 文件凭据零命中）。
+
+**真机冒烟（2026-12-03 补测，用户提供 key、一次性环境变量、未落盘）**：
+- `GET /v1/models` 返回 2 个模型 `deepseek-flash` / `deepseek-v4-pro`，NET-6 用的 `deepseek-flash` 在列，旧 `deepseek-chat`/`deepseek-reasoner` 确已不在。
+- `POST /v1/chat/completions` 带 `tools` + `thinking:{type:disabled}`：`finish_reason=tool_calls`，返回 2 个 `web_search` 调用，`completion_tokens=76`、`reasoning_tokens` 缺失 → NET-2 的关思考翻译真实生效，模型具备 function calling 能力。
+- 对照：不带 `thinking` 时 128 个 token 全是 reasoning、正文空、`finish_reason=length` → 印证关思考参数不可省。
+- `POST /v1/tools/search`（`count=2, need_content=true`）：返回 `results[]`，字段 `title/url/snippet/summary/content` 齐备，NET-3 的解析与格式化路径有效。
+- **边界**：仅验证端点连通性与请求/响应契约，未跑完整 agentic 工单闭环（Plane 状态回写、outbox、评论）；真实 key 未写进仓库/配置/测试，用后由环境变量注入。
 
 ## v0.7.3-alpha · 2026-12-03 · research 路线预算分级 + 16384 窗口（MAX-1）
 
