@@ -121,9 +121,14 @@ class LLMExecutor(Executor):
         # 取自系统时钟、不读工单描述、不写死具体日期；来自系统故不加 untrusted marker。
         date_block = ""
         if use_tools and ctx.prompt_template == "research":
+            # DATE-2（GROWTH-21 run 21）：日期行必须前置到 memory 之前，且措辞
+            # 同时覆盖工单与历史记录——run 21 里 12-03 注入在 memory 之后，模型
+            # 先读到满屏 12-01/12-02 的历史摘要，仍把旧日期当成调研对象。
             date_block = (
                 f"当前日期（系统提供，权威）：{date.today().isoformat()}\n"
-                "工单内出现的日期若与此冲突，以此为准。\n\n"
+                "无论工单内容还是下方历史处理记录里出现什么日期，凡涉及"
+                "「今天 / 最新 / 当前 / 近期」的判断与检索词，一律以本行日期为准，"
+                "不要沿用历史记录里的旧日期。\n\n"
             )
 
         for attempt in range(2):
@@ -132,7 +137,7 @@ class LLMExecutor(Executor):
                 {
                     "role": "user",
                     "content": (
-                        f"{memory_block}{date_block}工单标题："
+                        f"{date_block}{memory_block}工单标题："
                         f"{input_guard.enclose_untrusted(str(issue['name']), marker_key)}\n\n"
                         f"工单描述：\n{input_guard.enclose_untrusted(issue_to_text(issue), marker_key)}"
                     ),

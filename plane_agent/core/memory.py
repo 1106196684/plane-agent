@@ -87,7 +87,14 @@ def memory_prompt_block(summary: dict | None, window: int = 5) -> str:
     """把摘要渲染成注入 user message 的前置段落；无摘要返回空串。"""
     if not summary:
         return ""
-    parts = ["【本工单此前的处理记录（最近 %d 次，供参考，不要照抄）】" % window]
+    # DATE-1（GROWTH-21 run 21）：此前 memory 段落里的绝对日期未标注，模型把
+    # 历史记录中的 12-01/12-02 当成"工单背景"，搜索词全写旧日期。这里不删日期
+    # （历史日期本身有信息价值），而是显式声明它是历史、不代表今天。
+    parts = [
+        "【本工单此前的处理记录（最近 %d 次，历史记录，仅供背景参考，不要照抄）】" % window,
+        "注意：以下记录中出现的日期都是当时处理的历史日期，不是今天的日期；"
+        "涉及「今天/最新/当前」的判断与检索，一律以本消息顶部的系统日期为准。",
+    ]
     if summary.get("overview"):
         parts.append("概况：" + summary["overview"][:600])
     if summary.get("steps"):

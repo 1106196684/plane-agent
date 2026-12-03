@@ -98,6 +98,55 @@ class TestOutboxIdempotency(unittest.TestCase):
         self.assertEqual(added, 1)
         self.assertEqual(len(store.pending_ops()), 2)
 
+    def test_enqueue_many_keys_reports_exact_dropped_op(self):
+        """G21R-1：总数无法定位是哪条被吞，key 集合可精确判断 patch 是否被跳。"""
+        store = new_store()
+        store.enqueue("i-1", "patch_issue", {"body": {}}, "i-1:patch_issue:review:run:19")
+        added, keys = store.enqueue_many_keys([
+            # 评论被 G21-4 抑制的模拟：这个 key 是新入队的
+            ("i-1", "add_comment", {"html": "x"}, "i-1:add_comment:fp"),
+            # patch 撞旧键（无 run 粒度）→ 应被吞
+            ("i-1", "patch_issue", {"body": {}}, "i-1:patch_issue:review:run:19"),
+        ])
+        self.assertEqual(added, 1)
+        self.assertIn("i-1:add_comment:fp", keys)
+        self.assertNotIn("i-1:patch_issue:review:run:19", keys)
+        store.close()
+
+    def test_same_issue_different_runs_each_get_patch(self):
+        """G21R-1 B1：同一 issue 不同 run_id 两次完成 → 两条 patch 均入队。"""
+        store = new_store()
+        run19 = "i-1:patch_issue:human review:run:19"
+        run21 = "i-1:patch_issue:human review:run:21"
+        _, first = store.enqueue_many_keys([
+            ("i-1", "patch_issue", {"body": {"state": "review"}}, run19)
+        ])
+        _, second = store.enqueue_many_keys([
+            ("i-1", "patch_issue", {"body": {"state": "review"}}, run21)
+        ])
+        self.assertIn(run19, first)
+        self.assertIn(run21, second)
+        patch_ops = [o for o in store.pending_ops() if o["op"] == "patch_issue"]
+        self.assertEqual(len(patch_ops), 2)
+        store.close()
+
+    def test_same_run_repeat_is_still_idempotent(self):
+        """G21R-1 B2：同 run 重复 → 只一条（幂等仍生效）。"""
+        store = new_store()
+        key = "i-1:patch_issue:human review:run:21"
+        first_added, first_keys = store.enqueue_many_keys([
+            ("i-1", "patch_issue", {"body": {}}, key)
+        ])
+        second_added, second_keys = store.enqueue_many_keys([
+            ("i-1", "patch_issue", {"body": {}}, key)
+        ])
+        self.assertEqual(first_added, 1)
+        self.assertEqual(second_added, 0)
+        self.assertIn(key, first_keys)
+        self.assertNotIn(key, second_keys)
+        self.assertEqual(len([o for o in store.pending_ops() if o["op"] == "patch_issue"]), 1)
+        store.close()
+
     def test_crash_before_flush_then_restart_sends_exactly_once(self):
         """模拟结论评论已入队、发送前崩溃：重建 worker 后 flush 补发，评论恰好一条。"""
         store = new_store()

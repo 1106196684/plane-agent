@@ -82,6 +82,9 @@ agent:
   # 混合思考模型 reasoning 占大头，1600→3200 时正文为 0，6000 实测可正常收尾。
   # 留空 / 非正整数 → 回退全局 llm.max_tokens（一键回退）。
   research_fallback_max_tokens: 6000
+  # DATE-3：报告开头日期与系统日期不符时只记 advisory 事件，不判失败、不阻断交付。
+  # false 关闭扫描；缺键继承默认 true。
+  date_advisory: true
   # NET-1：兜底路径切云端 provider（可选）。留空 = 保持本地，向后兼容。
   # 要走 DeepSeek，填下面三项（provider 填 deepseek，base_url 填网关地址，
   # api_key 建议留空走环境变量 DEEPSEEK_API_KEY，切勿明文写进配置文件）。

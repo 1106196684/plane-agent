@@ -96,6 +96,9 @@ def _default_cfg() -> dict:
             # 混合思考模型 reasoning 吃掉大部分预算，1600→3200 时正文为 0；6000 实测可正常收尾。
             # 缺键 / 空串 / 非正整数 → 回退全局 llm.max_tokens（一键回退）。
             "research_fallback_max_tokens": 6000,
+            # DATE-3（GROWTH-21 run 21）：报告开头日期与系统日期不符时记 advisory，
+            # 不判失败、不阻断交付、不改状态流转；设 False 关闭扫描。
+            "date_advisory": True,
             # NET-1：兜底路径的 provider 端点覆盖；空 = 保持本地（向后兼容）。
             # 要让它走 DeepSeek，由部署者在 config 里填 provider/base_url/api_key，
             # 或提供 routes[] 的调研路由（显式标签路由优先）。

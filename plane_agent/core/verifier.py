@@ -211,6 +211,43 @@ def findings_to_handoff(findings: list[Finding]) -> str:
 _FAKE_SOURCE_RE = re.compile(r"(?:来源[：:]\s*)?\[?web_search\s*\(", re.I)
 
 
+# DATE-3（GROWTH-21 run 21）：产出里写死的绝对日期，格式如 2026年12月2日 / 2026-12-02。
+_DATE_LITERAL_RE = re.compile(r"(20\d{2})[-/年](\d{1,2})[-/月](\d{1,2})")
+
+
+def stale_report_date(output: str, today_iso: str) -> dict | None:
+    """DATE-3：报告开头写的日期与系统日期不符 → 返回 advisory dict 供留痕。
+
+    独立于 verify_output 主判定（不新增 ALLOWED_CODES、不进修正轮、不判失败、
+    不改 memory「已完成」）。刻意返回 dict 而非 Finding——Finding 的 __post_init__
+    有 code 白名单，新增码会污染既有 6 类 finding 的语义。只扫开头 240 字：
+    run 21 的「调研对象为2026年12月2日」就在首句；正文依据段引用历史新闻日期
+    是合法的，不扫。
+
+    today_iso 由调用方从系统时钟传入（date.today().isoformat()），不在此处取时钟，
+    保持纯函数可测。缺参或产出无日期字面量返回 None。
+    """
+    if not today_iso:
+        return None
+    head = (output or "")[:240]
+    dated = _DATE_LITERAL_RE.findall(head)
+    if not dated:
+        return None
+    try:
+        ty, tm, td = (int(x) for x in today_iso.split("-"))
+    except (ValueError, TypeError):
+        return None
+    today_norm = f"{ty}年{tm}月{td}日"
+    found = [f"{int(y)}年{int(m)}月{int(d)}日" for y, m, d in dated]
+    if today_norm in found:
+        return None
+    return {
+        "code": "stale_report_date",
+        "detail": "报告开头写的调研日期与系统当天日期不符，可能是历史记忆带歪了检索词",
+        "evidence": f"report_date={found[0]}, system_date={today_norm}",
+    }
+
+
 def missing_search_evidence(output: str, tool_calls_done: set[str] | list[str] | None) -> Finding | None:
     """SEQ-4：0 次真实 web_search 却写了来源引用 → 返回 Finding 供 trace 留痕。
 

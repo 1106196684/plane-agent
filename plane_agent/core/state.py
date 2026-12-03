@@ -162,12 +162,17 @@ class StateStore:
             )
             return cur.rowcount == 1
 
-    def enqueue_many(self, ops: list[tuple[str, str, dict, str]]) -> int:
-        """同一事务内批量入队，返回实际新入队条数。
+    def enqueue_many_keys(
+        self, ops: list[tuple[str, str, dict, str]]
+    ) -> tuple[int, set[str]]:
+        """同一事务内批量入队，返回 (实际入队条数, 实际入队的幂等键集合)。
 
         每条为 (issue_id, op, payload, idempotency_key)。
+        G21R-1：完成路径的 ops 可能同时含 add_comment 与 patch_issue，只看总数
+        无法定位是哪条被 INSERT OR IGNORE 吞掉，故额外返回入队成功的 key 集合。
         """
         added = 0
+        keys: set[str] = set()
         with self._write_tx():
             for issue_id, op, payload, key in ops:
                 cur = self._conn.execute(
@@ -182,7 +187,14 @@ class StateStore:
                         self._utc_now(),
                     ),
                 )
-                added += 1 if cur.rowcount == 1 else 0
+                if cur.rowcount == 1:
+                    added += 1
+                    keys.add(key)
+        return added, keys
+
+    def enqueue_many(self, ops: list[tuple[str, str, dict, str]]) -> int:
+        """同一事务内批量入队，返回实际新入队条数（兼容既有调用方）。"""
+        added, _ = self.enqueue_many_keys(ops)
         return added
 
     def pending_ops(self, limit: int = 50) -> list[dict]:

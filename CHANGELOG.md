@@ -1,5 +1,18 @@
 # 变更说明
 
+## v0.7.6-alpha · 2026-12-03 · run 21 状态回写与日期污染修复（G21R-1 / DATE-1~3）
+
+GROWTH-21 run 21 复现两个独立症状：① 状态没到 Human Review——G21R-1 幂等键 bug 原样复现（run 19 已用过同一把键，run 20/21 连续被吞），清单此前出了但未实施；② 给出 12-02 的昨天内容——memory 里三条旧日期(12-01/12-02)被当成工单背景，模型据此构造搜索词，verifier 无时效检查放行。本批一起修。
+
+- **G21R-1 状态回写**：patch 幂等键加 `:run:{run_id}` 粒度——每次执行各记各的账；崩溃补发仍复用入队时固化的键，恰好一条。`add_comment` 键未动（G21-4 同结论评论抑制不退化）。`StateStore.enqueue_many_keys()` 新增：返回 `(added, 实际入队的 key 集合)`——完成路径 ops 可能同时含 comment 与 patch，只看总数无法定位是哪条被吞；`enqueue_many()` 保持原签名兼容既有调用方。patch 未入队时打 warning + `outbox` 事件的 `stage=op_dropped`（payload 含 issue_id/run_id/op/result），不再假报「已入 outbox」。
+- **DATE-1 memory 日期标注**：`memory_prompt_block()` 标题改为「历史记录，仅供背景参考，不要照抄」，并追加一行「记录中出现的日期都是当时处理的历史日期，不是今天的日期」。不删日期本身（历史日期有信息价值），只框定语义。该函数仅 `llm.py:115` 一处生产调用，无扩散风险。
+- **DATE-2 权威日期前置**：`llm.py` 的 user message 拼接从 `{memory_block}{date_block}` 改为 `{date_block}{memory_block}`，措辞扩展为「无论工单内容还是下方历史处理记录里出现什么日期…一律以本行日期为准」。日期仍在 user message、不进 system/prompt 模板，KV cache 影响与 SEQ-2 相同。`research.md` 新增第 9 条静态规则：检索词里的日期一律取系统提供的当前日期，历史记录里的旧日期不得用作检索词（不含具体日期字面量，prompt hygiene 通过）。
+- **DATE-3 日期一致性 advisory**：`verifier.py` 新增纯函数 `stale_report_date(output, today_iso)`，只扫产出开头 240 字（run 21 的旧日期就在首句），正文引用历史新闻日期不扫。返回轻量 dict 而非 `Finding`——`Finding.__post_init__` 有 code 白名单，新增码会污染既有 6 类 finding；**ALLOWED_CODES 未改、主判定未动**。worker 成功路径记 `verify` 事件的 `stage=stale_report_date`、`severity=advisory`，不判失败、不改状态、不发第二条评论。`agent.date_advisory` 开关（默认 true，缺键继承），false 关闭。
+
+**验证**：专项——outbox 21 项、research date 6 项、stale date 7 项全过；冻结时钟端到端复现 run 21 场景，确认 user message 首行是 12-03、memory 段标注历史、12-02 原文仍作背景保留。`check_all` 六步全绿（anchors 默认跳过；67 文件 AST / 311 单测 / 16/16 评测 / prompt 9 项 / diff-check 无输出 / 69 文件凭据零命中）。`check_prompt.py` 评测 16/16 + prompt 回归 9 项通过。
+
+**边界**：未跑 worker 真机全链路（Plane API 历史 401，本地 outbox/events 交叉验证为主）；状态是否真到 Human Review 需真机回读确认。DATE-3 只提示不纠正，检索词是否改用 12-03 最终取决于模型遵循 prompt 的效果，需真机工单复验。
+
 ## v0.7.5-alpha · 2026-12-03 · 时效兜底路由精准度修正（ROUTE-1~3）
 
 显式标签路由实测 10/10 精准，问题全在无标签时效兜底：宽泛词误命中、标题漏判。本批只修这两类误判，不动显式标签路由、模型切换、预算分级与 NET-1 端点字段。

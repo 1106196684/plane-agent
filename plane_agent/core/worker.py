@@ -874,6 +874,25 @@ class Worker:
                 )
                 log.warning("产出含来源引用但本轮 0 次 web_search，已留痕供人工复核")
 
+        # DATE-3（GROWTH-21 run 21）：报告开头写旧日期 → 只记 advisory，不判失败、
+        # 不改状态流转、不发第二条评论。与 SEQ-4 / INJ-1 的 advisory 模式一致。
+        if ctx.prompt_template == "research" and (self.cfg.get("agent") or {}).get("date_advisory", True):
+            from datetime import date as _date
+            from .verifier import stale_report_date
+
+            stale = stale_report_date(output, _date.today().isoformat())
+            if stale is not None:
+                self.store.log_event(
+                    "verify", issue_id=issue["id"], run_id=run_id,
+                    payload={
+                        "stage": "stale_report_date",
+                        "codes": [stale["code"]], "count": 1,
+                        "model": ctx.model or "",
+                        "severity": "advisory",
+                    },
+                )
+                log.warning("报告开头日期与系统日期不符，已留痕供人工复核：%s", stale["evidence"])
+
         progress.step(2, "done")
         # G21-3：只有校验全部通过才写「已完成」摘要。
         self._save_run_memory(issue["id"], issue, output, window=memory_window)
@@ -903,19 +922,42 @@ class Worker:
                     f"{issue['id']}:add_comment:{fingerprint}",
                 )
             )
+        patch_key = ""
         if review:
+            # G21R-1：幂等键加 run 粒度——旧键只有 issue+状态名，同一工单第二次
+            # 完成后被 INSERT OR IGNORE 静默吞掉，状态永远停在 AI Developing，
+            # 而日志仍报"已入 outbox"（run 19/20/21 连续复现）。加 run_id 后
+            # 每次执行各记各的账；崩溃补发仍复用入队时固化的键，恰好一条。
+            patch_key = f"{issue['id']}:patch_issue:{review['name'].casefold()}:run:{run_id}"
             ops.append(
                 (
                     issue["id"],
                     "patch_issue",
                     {"project_id": project["id"], "issue_id": issue["id"], "body": {"state": review["id"]}},
-                    f"{issue['id']}:patch_issue:{review['name'].casefold()}",
+                    patch_key,
                 )
             )
-        self.store.enqueue_many(ops)
+        _, enqueued_keys = self.store.enqueue_many_keys(ops)
         self.flush_outbox()
         if review:
-            log.info("状态 → %s（已入 outbox）", review["name"])
+            if patch_key in enqueued_keys:
+                log.info("状态 → %s（已入 outbox）", review["name"])
+            else:
+                # 评论被 G21-4 抑制是预期的，不计入此处；只报 patch 被吞。
+                log.warning(
+                    "状态 → %s 入队被跳过（幂等键重复），本轮未发出 patch；"
+                    "检查 outbox 是否已有该 run 的 patch_issue", review["name"],
+                )
+                self.store.log_event(
+                    "outbox",
+                    issue_id=issue["id"],
+                    run_id=run_id,
+                    payload={
+                        "stage": "op_dropped",
+                        "op": "patch_issue",
+                        "result": "dropped",
+                    },
+                )
         log.info("完成 %s", seq)
 
     # ---- 租约自愈 ----

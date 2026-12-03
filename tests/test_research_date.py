@@ -58,8 +58,27 @@ class TestResearchDate(unittest.TestCase):
         messages, _ = capture_messages(ctx)
         user = messages[1]["content"]
         self.assertIn("当前日期（系统提供，权威）：2026-12-02", user)
-        self.assertIn("工单内出现的日期若与此冲突，以此为准。", user)
+        # DATE-2：措辞覆盖历史记录，不再只是「工单内出现的日期」
+        self.assertIn("历史处理记录里出现什么日期", user)
+        self.assertIn("一律以本行日期为准", user)
         self.assertLess(user.index("当前日期"), user.index("工单标题："))
+
+    def test_date_line_precedes_memory_block(self):
+        """DATE-2（GROWTH-21 run 21）：权威日期必须前置到 memory 之前。"""
+        ctx = ExecutionContext(
+            model="qwen/qwen3-8b", enable_tools=True,
+            prompt_template="research", enable_thinking=False,
+            runtime={"memory_summary": {
+                "overview": "调研对象为2026年12月2日AI大事记",
+                "steps": "- 今日（2026-12-02）AI大事记", "todos": "",
+            }, "memory_window": 5},
+        )
+        messages, _ = capture_messages(ctx)
+        user = messages[1]["content"]
+        self.assertIn("【本工单此前的处理记录", user)
+        self.assertLess(user.index("当前日期（系统提供，权威）"), user.index("【本工单此前的处理记录"))
+        # DATE-1：memory 段显式声明历史日期不代表今天
+        self.assertIn("都是当时处理的历史日期，不是今天的日期", user)
 
     def test_non_research_path_has_no_date_line(self):
         ctx = ExecutionContext(model="m", enable_tools=False, prompt_template="default")
