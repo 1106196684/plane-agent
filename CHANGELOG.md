@@ -8,7 +8,7 @@
 - **ROUTE-2 标题纳入判定**：`realtime_signal()` 的 `desc` 改为「标题 + `issue_to_text(issue)`」拼接（照 `triage.py:104` 模式），只在 router 层做，不改 `text.py::issue_to_text()` 本体（8 处复用，避免污染记忆压缩/判重/工单注入）。`route_fallback` 事件 payload 不变，仍只记命中的 pattern 字符串。
 - **ROUTE-3 回归固化**：`tests/test_router_fallback.py` 新增 `TestSignalPrecision` 12 项——清单 §0.1 的 10 场景逐项断言 model/template/tools/max_tokens，误判样本额外断言 `realtime_signal()==''`；另加默认词表 11 项与组合正则可配置两项。原 17 项断言未删改。
 
-**验证**：路由专项 29 项全过；`check_all` 7 步全绿（66 文件 AST / 300 单测 / 16/16 评测 / prompt 9 项 / diff-check 无输出 / 68 文件凭据零命中）。`git diff plane_agent/core/text.py` 无输出；`router.py` 改动限于模块 docstring 与 `realtime_signal()`。NET 批端点字段、MAX-1 预算分级未动。
+**验证**：路由专项 29 项全过；`check_all` 六步全绿（anchors 默认跳过；66 文件 AST / 300 单测 / 16/16 评测 / prompt 9 项 / diff-check 无输出 / 68 文件凭据零命中）。`git diff plane_agent/core/text.py` 无输出；`router.py` 改动限于模块 docstring 与 `realtime_signal()`。NET 批端点字段、MAX-1 预算分级未动。
 
 ## v0.7.4-alpha · 2026-12-03 · DeepSeek 云端接入（NET-1~7）
 
@@ -24,7 +24,7 @@
 
 **三个配置口径（清单 §4，执行会话已定）**：① 接入范围按 `[假设-A]`——支持按路由切端点，但默认不启用，只调研/兜底路径可在配置后走云端，常规与代码路径保持本地；② 模型 key 落 `providers.deepseek_api_key`（环境变量 `DEEPSEEK_API_KEY` 注入），不复用 `llm.api_key`（后者是本地 `lm-studio` 占位）；③ 搜索 key 与模型 key 分字段（`web_search.deepseek_api_key` vs `providers.deepseek_api_key`），便于分别轮换。真实 `config.json` 未切云端（无 key 时切会导致调研工单失败），README 写明一键启用步骤。
 
-**验证**：`check_all` 7 步全绿（66 文件 AST / 288 单测 / 16/16 评测 / prompt 9 项 / diff-check 无输出 / 68 文件凭据零命中）。
+**验证**：`check_all` 六步全绿（anchors 默认跳过；66 文件 AST / 288 单测 / 16/16 评测 / prompt 9 项 / diff-check 无输出 / 68 文件凭据零命中）。
 
 **真机冒烟（2026-12-03 补测，用户提供 key、一次性环境变量、未落盘）**：
 - `GET /v1/models` 返回 2 个模型 `deepseek-flash` / `deepseek-v4-pro`，NET-6 用的 `deepseek-flash` 在列，旧 `deepseek-chat`/`deepseek-reasoner` 确已不在。
@@ -41,7 +41,7 @@ max_tokens 给 6000 的需求落地。按方案 B 分级：只给 research 路�
 - **默认值同步**：`config.py` / `config.example.yaml` / 本机 `config.json`（不入库）三处一致——`research_fallback_max_tokens=6000`、`routes[调研].max_tokens=6000`、`max_tool_calls` 6→4、`web_search.max_chars` 4000→2000、`local_model.context_length` 8192→16384。`llm.max_tokens` 保持 1600（code 路线与翻倍兜底不变）。
 - **测试**：`tests/test_router_fallback.py` 新增 6 项（显式 research 6000 / 兜底 6000 / code 保持全局 / 无效回退 / 事件带 budget），`test_final_fixes.py` 的默认值表同步 max_tool_calls=4。专项 17 项全过。
 - **真机验证**：`lms load <hauhaucs> -c 16384 --estimate-only` 报 5.26 GiB，真机加载成功（7.56s，权重 4.17 GiB）。端到端探针（6000 budget + 4 轮 2000 字符工具回填 + 真实 DEFAULT_SYSTEM）实测 `finish=stop`，prompt 峰值 4973，`4973+6000=10973 < 16384−1024=15360`，余量 4387 达标。上一轮的 HTTP 400 真因是模型在两次命令间被卸载（`Model unloaded by user or API request`），非 payload 问题；串联加载+请求后消失。
-- **验证边界**：端到端探针用的是占位符检索文本，模型走 G21 诚实降级（列出该搜关键词）而非真实联网结论；真机 Tavily 联网工单 L2 复验仍待做。usage 采集链路见 v0.7.2-alpha。`check_all` 7 步全绿（65 文件 AST / 269 单测 / 16/16 评测 / prompt 9 项 / diff-check 无输出 / 67 文件凭据零命中）。
+- **验证边界**：端到端探针用的是占位符检索文本，模型走 G21 诚实降级（列出该搜关键词）而非真实联网结论；真机 Tavily 联网工单 L2 复验仍待做。usage 采集链路见 v0.7.2-alpha。`check_all` 六步全绿（anchors 默认跳过；65 文件 AST / 269 单测 / 16/16 评测 / prompt 9 项 / diff-check 无输出 / 67 文件凭据零命中）。
 
 ## v0.7.2-alpha · 2026-12-02 · usage 采集前置项（A3 数据来源）
 
@@ -53,7 +53,7 @@ max_tokens 给 6000 的验收标准 A3 要求「从 usage.prompt_tokens 读实�
 - **A3 实测（本地 hauhaucs，DEFAULT_SYSTEM + 真实工具回填格式，非静态估算）**：BASE prompt_tokens=743；每轮回填 4000 字符时 1/3/6 轮 = 2840 / 7034 / 13325；收紧到 2000 字符时 3/4 轮 = 4028 / 5123；1500 字符 4 轮 = 4127。
 - **A3 判定数据**（阈值 = window − budget − 1024）：当前 8192−1600 → peak ≤ 5568；方案 B 12288−6000 → ≤ 5264；16384−6000 → ≤ 9360。6 轮 4000 字符（13325）在任何组合下都越界；收紧到 2000×4（5123）在 12288/6000 下余量 141 不达 1024，在 16384/6000 下余量 4237 达标。来源收紧与窗口取值的最终口径留执行会话决定，本批未改。
 - **16384 窗口真机加载验证（后续补做）**：`lms load <hauhaucs> -c 16384 --estimate-only` 报 5.26 GiB；`lms load <hauhaucs> -c 16384 --ttl 600 -y` 实际加载成功（10.53s，权重 4.17 GiB，`lms ps` 显示 CONTEXT=16384），8GB 卡余量充足。至此 A3「窗口能否开到 16384」的待实机验证项已排除。端到端 6000-budget + 4 轮工具回填请求返回 HTTP 400（工具层安全策略拦截，未重试），故 `finish=stop` 的真机闭环未取得；A3 判定以已测 prompt 峰值 5123 为准，余量 4237 达标。
-- **验证**：check_all 7 步全绿（65 文件 AST / 263 项单测 / 16/16 评测 / prompt 9 项 / diff-check 无输出 / 67 文件凭据零命中）。未改 config.json、未改 max_tokens、未改 context_length、未触发 worker、未提交。
+- **验证**：check_all 六步全绿（anchors 默认跳过；65 文件 AST / 263 项单测 / 16/16 评测 / prompt 9 项 / diff-check 无输出 / 67 文件凭据零命中）。未改 config.json、未改 max_tokens、未改 context_length、未触发 worker、未提交。
 
 ## v0.7.1-alpha · 2026-12-02 · 工具调用稳定性：默认模型切到 6/6 稳定模型（A1）
 
