@@ -39,16 +39,26 @@ def chat(
     enable_thinking: bool = False,
     tools: list[dict] | None = None,
     tool_choice: str = "auto",
+    provider: str = "",
 ) -> dict:
-    """调用 /chat/completions，返回原始响应 dict（含 choices / finish_reason）。"""
+    """调用 /chat/completions，返回原始响应 dict（含 choices / finish_reason）。
+
+    NET-2：思考开关按 provider 翻译。DeepSeek 不认 `enable_thinking`、默认开思考且
+    effort=high，故雲端端点改用 `thinking:{type:disabled/enabled}`；本地/LM Studio
+    及其它 OpenAI 兼容端点保持原 `enable_thinking:false`，确保 A4 本地路径零退化。
+    provider 缺省/未知一律按本地处理。
+    """
     payload: dict = {
         "model": model,
         "temperature": temperature,
         "max_tokens": max_tokens,
         "messages": messages,
     }
-    # 某些思考型模型（Qwen3 等）支持关闭思考，避免把 token 全烧在 reasoning 上
-    if enable_thinking is False:
+    if (provider or "").strip().casefold() == "deepseek":
+        # DeepSeek 思考模式：显式关/开，不塞 enable_thinking（不认且会污染请求）。
+        payload["thinking"] = {"type": "enabled" if enable_thinking else "disabled"}
+    elif enable_thinking is False:
+        # 本地 Qwen3 等混合思考模型：关闭思考，避免 token 全烧在 reasoning。
         payload["enable_thinking"] = False
     # function calling：把工具定义透传给 provider（LM Studio / OpenAI 兼容端点通用）
     if tools:

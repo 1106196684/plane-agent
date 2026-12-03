@@ -81,6 +81,12 @@ agent:
   # 混合思考模型 reasoning 占大头，1600→3200 时正文为 0，6000 实测可正常收尾。
   # 留空 / 非正整数 → 回退全局 llm.max_tokens（一键回退）。
   research_fallback_max_tokens: 6000
+  # NET-1：兜底路径切云端 provider（可选）。留空 = 保持本地，向后兼容。
+  # 要走 DeepSeek，填下面三项（provider 填 deepseek，base_url 填网关地址，
+  # api_key 建议留空走环境变量 DEEPSEEK_API_KEY，切勿明文写进配置文件）。
+  research_fallback_provider: ""
+  research_fallback_base_url: ""
+  research_fallback_api_key: ""
 
   # ---- 跨 run 重复结论评论抑制（G21-4）----
   # 最近 N 条结论评论的核心文本指纹相同 → 本次不再发新评论，只 patch 状态并记事件。
@@ -110,6 +116,14 @@ llm:
   default_model: "qwen2.5-coder-7b-instruct"
   max_tokens: 1600
   temperature: 0.3
+
+# ---- NET-1/NET-4 云端 provider（可选）----
+# 真实 key 只由环境变量 DEEPSEEK_API_KEY 注入，绝不写进本文件/仓库。
+# 模型名换代：DeepSeek 现用 deepseek-flash / deepseek-v4-pro；旧 deepseek-chat / reasoner 已弃用。
+# 启用方式二选一：① 给下方某条 routes[] 加 provider/base_url/model；② 填上面的
+# agent.research_fallback_* 让时效兜底路径走云端。二者都不填 = 全部走本地。
+providers:
+  deepseek_api_key: ""       # 留空走 DEEPSEEK_API_KEY 环境变量
 
 # ---- 本地模型加载（LM Studio 专用，其它 provider 忽略）----
 local_model:
@@ -151,12 +165,15 @@ command_timeout: 900
 command_env_allowlist: []
 
 # ---- 联网搜索（可选；只给开启 enable_tools 的路由用）----
-# API key 强烈建议用环境变量 TAVILY_API_KEY 注入，不要写进本文件。
-# Tavily 免费额度 1000 次/月，无需信用卡：https://tavily.com
+# NET-3：provider 可选 tavily（默认，旧行为）/ deepseek。
+# key 强烈建议用环境变量注入，不要写进本文件：
+#   tavily   → TAVILY_API_KEY（免费 1000 次/月，无需信用卡：https://tavily.com）
+#   deepseek → DEEPSEEK_SEARCH_API_KEY（与 Chat 同账号，但配置分字段便于分别轮换）
 web_search:
-  provider: "tavily"        # 目前仅支持 tavily
-  api_key: ""               # 或留空，用 TAVILY_API_KEY 环境变量
-  search_depth: "basic"     # basic | advanced（advanced 更准但更慢/更贵）
+  provider: "tavily"        # tavily | deepseek
+  api_key: ""               # tavily key；或留空用 TAVILY_API_KEY
+  deepseek_api_key: ""      # deepseek 搜索 key；或留空用 DEEPSEEK_SEARCH_API_KEY
+  search_depth: "basic"     # basic | advanced（仅 tavily；advanced 更准但更慢/更贵）
   max_results: 5
   result_chars: 500         # 每条结果正文截断长度
   max_chars: 2000           # MAX-1：单次回填上限 4000→2000，配合 4 次调用控 prompt 峰值
@@ -170,8 +187,12 @@ routes:
     model: "qwen3.5-4b-uncensored-hauhaucs-aggressive"
     prompt: "research"
     enable_thinking: false
-    enable_tools: true      # 调研路由允许联网搜索（需配 TAVILY_API_KEY）
+    enable_tools: true      # 调研路由允许联网搜索（需配对应 provider 的 key）
     max_tokens: 6000        # MAX-1：research 路由预算；code 路线保持全局 1600
+    # NET-1 云端示例（取消注释即生效，key 走 DEEPSEEK_API_KEY 环境变量）：
+    # provider: "deepseek"
+    # base_url: "https://api.deepseek.com"
+    # model: "deepseek-flash"
   - labels: ["代码", "code", "coding"]
     model: "qwen2.5-coder-7b-instruct"
     prompt: "code"

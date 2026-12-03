@@ -102,7 +102,9 @@ plane-agent watch
 
 > Windows 提示：如果 `python` 指向的是 Windows Store 占位符（执行报 "Python was not found"），用你实际安装的 Python 解释器绝对路径，或仓库里的 `run_once.bat` / `start_agent.bat` 入口。
 
-想用它联网查资料？给工单打"调研"标签，或者什么都不打、直接在描述里写"今天/最新"这类时效词——现在会自动联网并切到 `qwen3.5-4b-uncensored-hauhaucs-aggressive`。方法是把 Tavily 的 key 放进环境变量 `TAVILY_API_KEY`（免费 1000 次/月，不用绑卡）。没有 key 也能跑：会老老实实说"现在查不了"并列出该搜的关键词，不会编造来源。
+想用它联网查资料？给工单打"调研"标签，或者什么都不打、直接在描述里写"今天/最新"这类时效词——现在会自动联网并切到 `qwen3.5-4b-uncensored-hauhaucs-aggressive`。搜索默认走 Tavily：把 key 放进环境变量 `TAVILY_API_KEY`（免费 1000 次/月，不用绑卡）。没有 key 也能跑：会老老实实说"现在查不了"并列出该搜的关键词，不会编造来源。
+
+**也可以让调研走 DeepSeek 云端**（模型 + 搜索都上云，本地只留治理壳；常规/代码路径仍用本地模型）：把 `DEEPSEEK_API_KEY` 放进环境变量，再在 `config.json` 的「调研」路由加 `provider: "deepseek"` / `base_url: "https://api.deepseek.com"` / `model: "deepseek-flash"`（`config.example.yaml` 有现成注释示例）。搜索要用 DeepSeek 自家接口时，把 `web_search.provider` 改成 `deepseek`、环境变量给 `DEEPSEEK_SEARCH_API_KEY`。不配就全部走本地，行为与改造前一致。真实 key 只走环境变量，绝不要写进 `config.json` 或仓库。
 
 > 旧模板默认模型 `qwen/qwen3-8b` 的工具调用 6 次里只触发 2 次，已不再作为兜底默认。如果你用的是旧 `config.json`，需自行把 `agent.research_fallback_model` 和「调研」路由的 `model` 改成上面这个模型名，模板不会自动覆盖真实配置。
 
@@ -185,7 +187,12 @@ plane_agent/
 | `agent.resource_gate.enabled` | 资源闸门总开关。内存/显存不足时整轮延后，不领工单、不加载模型 |
 | `local_model.idle_unload` | 空闲主动卸载：agent 模型闲置超过 `idle_seconds` 且无活跃工单时自动卸载，不碰你手动加载的模型 |
 | `routes[].enable_tools` | 该路由是否允许 agentic 工具调用（联网搜索）。只给调研类路由开 |
-| `TAVILY_API_KEY` | 环境变量，联网搜索的 key（不写进 config/仓库）。Tavily 免费 1000 次/月，无需卡 |
+| `routes[].provider` / `base_url` / `api_key` | 路由级 provider 端点（NET-1）。填 `provider: deepseek` + `base_url` 让该路由走云端；`api_key` 建议留空走环境变量。不填 = 用全局本地端点 |
+| `agent.research_fallback_provider` / `_base_url` / `_api_key` | 无标签时效兜底路径的云端端点（NET-1），留空 = 本地 |
+| `web_search.provider` | 搜索后端：`tavily`（默认）或 `deepseek`（NET-3）。两者输出格式一致 |
+| `TAVILY_API_KEY` | 环境变量，Tavily 搜索 key（不写进 config/仓库）。免费 1000 次/月，无需卡 |
+| `DEEPSEEK_API_KEY` | 环境变量，DeepSeek **模型** key（NET-4）。不写进 config/仓库 |
+| `DEEPSEEK_SEARCH_API_KEY` | 环境变量，DeepSeek **搜索** key（NET-3）。与模型 key 分字段，便于分别轮换 |
 | `command` | `executor: command` 时执行的命令。推荐 argv 列表写法，见下方安全边界 |
 | `command_env_allowlist` | 允许显式透传给子进程的额外环境变量名列表，默认空 |
 | `command_timeout` | 子进程超时秒数，默认 900 |
@@ -198,7 +205,11 @@ routes:
     model: "qwen3.5-4b-uncensored-hauhaucs-aggressive"
     prompt: "research"
     enable_thinking: false
-    enable_tools: true      # 允许联网搜索（需 TAVILY_API_KEY）
+    enable_tools: true      # 允许联网搜索（需对应 provider 的 key）
+    # 走 DeepSeek 云端时取消注释（key 用 DEEPSEEK_API_KEY 环境变量）：
+    # provider: "deepseek"
+    # base_url: "https://api.deepseek.com"
+    # model: "deepseek-flash"
   - labels: ["代码", "code", "coding"]
     model: "qwen2.5-coder-7b-instruct"
     prompt: "code"
@@ -218,7 +229,7 @@ routes:
 
 ## 联网调研
 
-调研类路由开启 `enable_tools` 并配置 `TAVILY_API_KEY` 后，执行器进入 agentic 循环：模型判断需要查证时输出 `web_search` 工具调用 → 本地执行 Tavily 搜索 → 结果以 `role=tool` 回填 → 模型基于结果作答并标注来源，最多 3 轮防死循环。
+调研类路由开启 `enable_tools` 并配置搜索 key 后，执行器进入 agentic 循环：模型判断需要查证时输出 `web_search` 工具调用 → 本地执行搜索（默认 Tavily，`web_search.provider: deepseek` 时走 DeepSeek Search API）→ 结果以统一格式以 `role=tool` 回填 → 模型基于结果作答并标注来源，最多 3 轮防死循环。联网路径（含云端 DeepSeek）不触发本地 `lms load/unload`；云端模型也不会进本地卸载集合。`plane-agent doctor` 的 `cloud_endpoint` 字段显示云端端点连通性（未配置为 `null`）。
 
 - 工具调用能力取决于模型：`qwen3.5-4b-uncensored-hauhaucs-aggressive` 本地基准 6/6 稳定输出 `tool_calls`、拿到结果不编造；旧默认 `qwen/qwen3-8b` 仅 2/6；coder-7b（代码模型）不会用工具，所以只给调研路由开。
 - 没有 key 或搜索失败时，工具返回明确的降级文本，模型会把事实列入「风险与不确定性」而不是编造。

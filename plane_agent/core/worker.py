@@ -1343,6 +1343,10 @@ class Worker:
             return
         if not gateway.is_local_endpoint(str(self.cfg.get("llm", {}).get("base_url", ""))):
             return
+        # NET-5：没有本地 agent 模型就无需卸载（云端 run 的模型不进本地集合）。
+        # 避免云端 run 期间空转卸载事件，也确保不触碰云端 provider。
+        if not gateway.agent_model_ids(self.cfg):
+            return
         last = self.store.last_llm_activity_at()
         if last is None:
             return

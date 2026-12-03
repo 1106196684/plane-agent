@@ -1,5 +1,21 @@
 # 变更说明
 
+## v0.7.4-alpha · 2026-12-03 · DeepSeek 云端接入（NET-1~7）
+
+模型与搜索可选走 DeepSeek 云端；本地治理壳（verifier / outbox / memory / 状态机）不动。默认仍全本地，不配云端字段时行为与改造前逐字一致。
+
+- **NET-1 路由级端点**：`ExecutionContext` / `Route` 新增 `base_url` / `api_key` / `provider`；显式路由与时效兜底分支都覆盖到 ctx，`llm.run` 用 ctx 端点覆盖全局 `llm.base_url/api_key` 并把 provider 传给 `providers.chat`。`_chat_with_tools` 增加可选尾参数 `provider`（默认空串，既有调用零改动）。
+- **NET-2 思考开关翻译**：provider=deepseek 时请求体塞 `thinking:{type:disabled/enabled}`、不塞 `enable_thinking`；本地/未知 provider 保持 `enable_thinking:false`（本地路径零退化）。显式 provider 判据，不用 `is_local_endpoint`（避免其它云端端点被误判成 DeepSeek）。
+- **NET-3 搜索后端分流**：`web_search.py` 抽出 `_format_result`/`_search_tavily`/`_search_deepseek`，按 `web_search.provider` 分发，DeepSeek 走 `/v1/tools/search`（Bearer key、Body `query/count/need_content`），`results[]` 整理成与 Tavily 同格式；`max_chars` 截断共用；失败返回明确降级文本。snippet 缺失回退 summary/content。
+- **NET-4 key 与 doctor**：`_ENV_MAP` 新增 `DEEPSEEK_API_KEY`→`providers.deepseek_api_key`、`DEEPSEEK_SEARCH_API_KEY`→`web_search.deepseek_api_key`——**与 `TAVILY_API_KEY` 分字段**，避免两个环境变量映射同键互相覆盖。`_probe_llm` 扩展可选端点参数（不传 = 原行为）；`doctor` 新增 `cloud_endpoint` 字段并列输出云端探测，不打印 key。
+- **NET-5 卸载判据**：`gateway.is_cloud_route()` / `is_cloud_model()` 新增；云端路由的 model 不进 `agent_model_ids`，`ensure_model()` 对云端模型直接返回 True（避免 600s 超时 + 虚假 `model_load_failed`）；`_maybe_idle_unload` 在无本地 agent 模型时跳过。
+- **NET-6 模型名**：配置与文档统一 `deepseek-flash`（可选 `deepseek-v4-pro`），旧 `deepseek-chat`/`deepseek-reasoner` 已弃用、不采用。
+- **NET-7 CI 零付费**：新增 `tests/test_cloud_provider.py` 19 项，provider/搜索端点全部 mock，不真发请求、不读真实 key。
+
+**三个配置口径（清单 §4，执行会话已定）**：① 接入范围按 `[假设-A]`——支持按路由切端点，但默认不启用，只调研/兜底路径可在配置后走云端，常规与代码路径保持本地；② 模型 key 落 `providers.deepseek_api_key`（环境变量 `DEEPSEEK_API_KEY` 注入），不复用 `llm.api_key`（后者是本地 `lm-studio` 占位）；③ 搜索 key 与模型 key 分字段（`web_search.deepseek_api_key` vs `providers.deepseek_api_key`），便于分别轮换。真实 `config.json` 未切云端（无 key 时切会导致调研工单失败），README 写明一键启用步骤。
+
+**验证**：`check_all` 7 步全绿（66 文件 AST / 288 单测 / 16/16 评测 / prompt 9 项 / diff-check 无输出 / 68 文件凭据零命中）。**未做真机云端冒烟**（需真实 key，清单 §1 NET-7 约定由用户本人执行）；`deepseek-flash` 对 tools 的支持与 `/v1/tools/search` 前缀以真机 `GET /models` 回读为准，不宣称已在生产验证。
+
 ## v0.7.3-alpha · 2026-12-03 · research 路线预算分级 + 16384 窗口（MAX-1）
 
 max_tokens 给 6000 的需求落地。按方案 B 分级：只给 research 路径放大预算，代码路线保持 1600 与翻倍兜底；配套收紧工具回填、升高窗口。不换模型、不改路由策略、不动 verifier/状态机。

@@ -86,8 +86,10 @@ class LLMExecutor(Executor):
     def run(self, issue: dict, ctx: ExecutionContext) -> str:
         cfg = self.cfg
         llm_cfg = cfg.get("llm", {})
-        base = llm_cfg.get("base_url", "http://127.0.0.1:1234/v1").rstrip("/")
-        api_key = llm_cfg.get("api_key", "lm-studio")
+        # NET-1：路由级端点覆盖（空 = 用全局）。provider 随调用下传，用于思考开关翻译。
+        base = (ctx.base_url or llm_cfg.get("base_url", "http://127.0.0.1:1234/v1")).rstrip("/")
+        api_key = ctx.api_key or llm_cfg.get("api_key", "lm-studio")
+        provider = ctx.provider or ""
         model = ctx.model or llm_cfg.get("default_model", "qwen2.5-coder-7b-instruct")
         budget = ctx.max_tokens or int(llm_cfg.get("max_tokens", 1600))
         temperature = ctx.temperature if ctx.temperature is not None else float(llm_cfg.get("temperature", 0.3))
@@ -138,7 +140,7 @@ class LLMExecutor(Executor):
             ]
             choice, tool_rounds = self._chat_with_tools(
                 base, api_key, model, messages, budget, temperature,
-                ctx.enable_thinking, use_tools, runtime, marker_key,
+                ctx.enable_thinking, use_tools, runtime, marker_key, provider,
             )
             content = (choice.get("message", {}).get("content") or "").strip()
             truncated = choice.get("finish_reason") == "length"
@@ -174,8 +176,11 @@ class LLMExecutor(Executor):
         use_tools: bool,
         runtime: dict | None = None,
         marker_key: str | None = None,
+        provider: str = "",
     ) -> tuple[dict, int]:
         """带 function calling 循环的对话。返回 (最终 choice, 工具调用轮数)。
+
+        NET-2：provider 由 run() 下传，ask() 内按它翻译思考开关；缺省空串 = 本地。
 
         ADV-3：
         - 工具定义与分发从 registry 取，不再硬编码工具名。
@@ -205,7 +210,7 @@ class LLMExecutor(Executor):
             data = providers.chat(
                 base, api_key, model, messages,
                 max_tokens=budget, temperature=temperature,
-                enable_thinking=enable_thinking, **kwargs,
+                enable_thinking=enable_thinking, provider=provider, **kwargs,
             )
             payload = _collect_usage(data, runtime)
             if payload:

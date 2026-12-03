@@ -33,8 +33,12 @@ _ENV_MAP = {
     "AGENT_LLM_BASE_URL": ("llm", "base_url"),
     "AGENT_LLM_API_KEY": ("llm", "api_key"),
     "AGENT_MODEL": ("llm", "default_model"),
-    # 联网搜索：key 只走环境变量，绝不写进 config 文件/仓库
+    # NET-4：DeepSeek 模型 key 走独立段，不污染本地 llm.api_key（lm-studio 占位）。
+    # 与搜索 key 分字段，避免两个环境变量映射同一键互相覆盖。
+    "DEEPSEEK_API_KEY": ("providers", "deepseek_api_key"),
+    # 联网搜索：不同 provider 的 key 分字段，均只走环境变量、不落盘。
     "TAVILY_API_KEY": ("web_search", "api_key"),
+    "DEEPSEEK_SEARCH_API_KEY": ("web_search", "deepseek_api_key"),
 }
 
 
@@ -89,6 +93,12 @@ def _default_cfg() -> dict:
             # 混合思考模型 reasoning 吃掉大部分预算，1600→3200 时正文为 0；6000 实测可正常收尾。
             # 缺键 / 空串 / 非正整数 → 回退全局 llm.max_tokens（一键回退）。
             "research_fallback_max_tokens": 6000,
+            # NET-1：兜底路径的 provider 端点覆盖；空 = 保持本地（向后兼容）。
+            # 要让它走 DeepSeek，由部署者在 config 里填 provider/base_url/api_key，
+            # 或提供 routes[] 的调研路由（显式标签路由优先）。
+            "research_fallback_provider": "",
+            "research_fallback_base_url": "",
+            "research_fallback_api_key": "",
             # ---- 跨 run 重复结论评论抑制（G21-4）----
             # 最近 N 条结论评论指纹相同则不再发新评论；0 = 关闭抑制。
             "repeat_comment_window": 3,
@@ -109,6 +119,11 @@ def _default_cfg() -> dict:
             "default_model": "qwen2.5-coder-7b-instruct",
             "max_tokens": 1600,
             "temperature": 0.3,
+        },
+        # NET-1/NET-4：云端 provider 的 key 独立成段；空串 = 未配置（走本地）。
+        # 真实 key 只由环境变量 DEEPSEEK_API_KEY 注入，不写进 config/仓库。
+        "providers": {
+            "deepseek_api_key": "",
         },
         "local_model": {
             "enabled": True,
@@ -136,6 +151,8 @@ def _default_cfg() -> dict:
         "web_search": {
             "provider": "tavily",
             "api_key": "",
+            # NET-3：DeepSeek 搜索 key 独立字段，由 DEEPSEEK_SEARCH_API_KEY 注入。
+            "deepseek_api_key": "",
             "search_depth": "basic",
             "max_results": 5,
             "result_chars": 500,

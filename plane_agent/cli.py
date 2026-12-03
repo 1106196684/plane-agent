@@ -37,21 +37,62 @@ def _data_dir(cfg: dict) -> Path:
     return d
 
 
-def _probe_llm(cfg: dict) -> dict:
+def _probe_llm(cfg: dict, *, base_url: str | None = None, api_key: str | None = None,
+               model: str | None = None) -> dict:
+    """探测一个 LLM 端点的连通性与模型在列状态（永不抛异常）。
+
+    NET-4：新增可选端点参数以探测云端 provider；不传时完全沿用全局 llm 配置，
+    保持既有 doctor / test_cli_observability 行为不变。
+    """
     llm_cfg = cfg.get("llm", {})
-    base = llm_cfg.get("base_url", "").rstrip("/")
-    model = llm_cfg.get("default_model", "")
+    base = (base_url if base_url is not None else llm_cfg.get("base_url", "")).rstrip("/")
+    key = api_key if api_key is not None else llm_cfg.get("api_key", "")
+    wanted = model if model is not None else llm_cfg.get("default_model", "")
     try:
-        names = providers.list_models(base, llm_cfg.get("api_key", ""))
+        names = providers.list_models(base, key)
         return {
             "reachable": True,
             "base_url": base,
             "models": names,
-            "configured_model": model,
-            "model_available": model in names,
+            "configured_model": wanted,
+            "model_available": wanted in names,
         }
     except Exception as exc:  # noqa: BLE001
         return {"reachable": False, "base_url": base, "error": str(exc)[:200]}
+
+
+def _cloud_probe(cfg: dict) -> dict | None:
+    """NET-4：从配置推断 DeepSeek 云端端点并返回探测结果；未配置则返回 None。
+
+    key 优先级：route.api_key > providers.deepseek_api_key（环境变量注入）。
+    不打印/不返回任何 key，仅返回端点、模型与在列状态。
+    """
+    api_key = ""
+    base = ""
+    model = ""
+    for route in cfg.get("routes", []) or []:
+        if isinstance(route, dict) and gateway.is_cloud_route(route):
+            base = str(route.get("base_url") or "").strip()
+            model = str(route.get("model") or "").strip()
+            api_key = str(route.get("api_key") or "").strip()
+            break
+    agent = cfg.get("agent") or {}
+    if not base:
+        base = str(agent.get("research_fallback_base_url") or "").strip()
+        model = model or str(agent.get("research_fallback_model") or "").strip()
+        api_key = api_key or str(agent.get("research_fallback_api_key") or "").strip()
+    if not base:
+        # 没有显式云端路由时，仍探测已通过环境变量注入的 DeepSeek key。
+        key_env = str((cfg.get("providers") or {}).get("deepseek_api_key") or "").strip()
+        if key_env:
+            base = "https://api.deepseek.com"
+            model = "deepseek-flash"
+            api_key = key_env
+    if not base:
+        return None
+    result = _probe_llm(cfg, base_url=base, api_key=api_key, model=model)
+    result["key_configured"] = bool(api_key)
+    return result
 
 
 def trace(cfg: dict, run_id: int | None) -> None:
@@ -145,6 +186,8 @@ def doctor(cfg: dict) -> None:
         "executor": cfg.get("executor"),
         "model": cfg.get("llm", {}).get("default_model") if cfg.get("executor") == "llm" else None,
         "llm_endpoint": _probe_llm(cfg) if cfg.get("executor") == "llm" else None,
+        # NET-4：云端端点并列输出；未配置时为 null，不影响既有字段。
+        "cloud_endpoint": _cloud_probe(cfg) if cfg.get("executor") == "llm" else None,
         "poll_seconds": cfg.get("agent", {}).get("poll_seconds"),
         "resources": {
             "snapshot": {

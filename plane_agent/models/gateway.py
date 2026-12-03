@@ -73,11 +73,29 @@ def unload_all(lms: Path) -> None:
         log.warning("lms unload --all 失败: %s", exc)
 
 
+def is_cloud_route(route: dict) -> bool:
+    """NET-5：显式配了非本地 provider 或云端 base_url 的路由 = 云端路由。
+
+    判据取 route 自身的声明，不用全局 llm.base_url——全局保持本地、
+    仅某条调研路由切云端时也必须正确识别。
+    """
+    if not isinstance(route, dict):
+        return False
+    provider = str(route.get("provider") or "").strip().casefold()
+    if provider and provider != "local":
+        return True
+    base = str(route.get("base_url") or "").strip()
+    return bool(base) and not is_local_endpoint(base)
+
+
 def agent_model_ids(cfg: dict) -> list[str]:
     """返回 plane-agent 可能加载的模型 ID 集合（去重、保序）。
 
     来源：llm.default_model / agent.triage_model / routes[].model /
     local_model.extra_agent_models。空值忽略。
+
+    NET-5：云端路由的 model（如 deepseek-flash）不进本地集合——它不是
+    lms 能加载的本地模型，也不该被 idle/busy 定向卸载尝试。
     """
     ids: list[str] = []
 
@@ -89,13 +107,32 @@ def agent_model_ids(cfg: dict) -> list[str]:
     add(cfg.get("llm", {}).get("default_model"))
     add(cfg.get("agent", {}).get("triage_model"))
     for route in cfg.get("routes", []) or []:
-        if isinstance(route, dict):
+        if isinstance(route, dict) and not is_cloud_route(route):
             add(route.get("model"))
     extra = cfg.get("local_model", {}).get("extra_agent_models", []) or []
     if isinstance(extra, list):
         for name in extra:
             add(name)
     return ids
+
+
+def is_cloud_model(cfg: dict, model: str) -> bool:
+    """NET-5：model 是否属于云端路由/兜底 provider（不该走本地 lms load）。"""
+    name = str(model or "").strip()
+    if not name:
+        return False
+    for route in cfg.get("routes", []) or []:
+        if isinstance(route, dict) and is_cloud_route(route):
+            if str(route.get("model") or "").strip() == name:
+                return True
+    agent = cfg.get("agent") or {}
+    provider = str(agent.get("research_fallback_provider") or "").strip().casefold()
+    if provider and provider != "local":
+        return True
+    base = str(agent.get("research_fallback_base_url") or "").strip()
+    if base and not is_local_endpoint(base):
+        return True
+    return False
 
 
 # lms ps 表格边框/表头行，解析时跳过；identifier 允许字母数字与 . _ / - : 。
@@ -216,9 +253,15 @@ def ensure_model(cfg: dict, model: str) -> bool:
 
     关键：加载目标模型前先卸载其它已加载模型。8GB 显存装不下两个 7-8B 模型，
     lms load 不会自动卸载旧模型，叠加会触发 OOM/CPU offload。
+
+    NET-5：云端路由模型（如 deepseek-flash）直接返回 True，不尝试 lms load——
+    避免 600s 超时 + 虚假 model_load_failed + 无谓卸载本地模型。
     """
     lm_cfg = cfg.get("local_model", {})
     if not lm_cfg.get("enabled", True):
+        return True
+    if is_cloud_model(cfg, model):
+        log.info("模型 %s 属云端 provider，跳过本地加载", model)
         return True
     lms = find_lms(cfg)
     if lms is None:

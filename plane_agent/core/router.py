@@ -36,6 +36,10 @@ class Route:
     enable_tools: bool = False
     # MAX-1：路由级生成预算覆盖；None = 用全局 llm.max_tokens。
     max_tokens: Optional[int] = None
+    # NET-1：路由级 provider 端点；空串 = 用全局。provider 缺省按本地处理。
+    base_url: Optional[str] = None
+    api_key: Optional[str] = None
+    provider: Optional[str] = None
 
 
 def issue_labels(issue: dict, label_names: dict[str, str] | None = None) -> list[str]:
@@ -85,6 +89,10 @@ def parse_routes(cfg: dict) -> list[Route]:
                 enable_thinking=bool(r.get("enable_thinking", False)),
                 enable_tools=bool(r.get("enable_tools", False)),
                 max_tokens=_positive_int(r.get("max_tokens")),
+                # NET-1：api_key 允许环境变量占位符（由 _apply_env 注入），此处只做去空白。
+                base_url=(r.get("base_url") or "").strip() or None,
+                api_key=(r.get("api_key") or "").strip() or None,
+                provider=(r.get("provider") or "").strip() or None,
             )
         )
     return routes
@@ -151,13 +159,21 @@ def resolve_context(
             # MAX-1：路由级预算覆盖（None = 保持全局 llm.max_tokens）。
             if route.max_tokens is not None:
                 ctx.max_tokens = route.max_tokens
+            # NET-1：路由级端点覆盖（None/空 = 保持全局 llm.base_url/api_key）。
+            if route.base_url:
+                ctx.base_url = route.base_url
+            if route.api_key:
+                ctx.api_key = route.api_key
+            if route.provider:
+                ctx.provider = route.provider
             log.info(
-                "工单 %s 命中路由标签 %s → model=%s prompt=%s max_tokens=%s",
+                "工单 %s 命中路由标签 %s → model=%s prompt=%s max_tokens=%s provider=%s",
                 issue.get("name"),
                 route.labels,
                 ctx.model,
                 ctx.prompt_template,
                 ctx.max_tokens,
+                ctx.provider or "local",
             )
             matched = True
             break
@@ -177,11 +193,21 @@ def resolve_context(
             )
             if fallback_budget is not None:
                 ctx.max_tokens = fallback_budget
+            # NET-1：兜底路径也支持切 provider（调研/时效兜底走云端时由这里赋端点）。
+            agent_cfg = cfg.get("agent") or {}
+            for key, attr in (
+                ("research_fallback_base_url", "base_url"),
+                ("research_fallback_api_key", "api_key"),
+                ("research_fallback_provider", "provider"),
+            ):
+                val = agent_cfg.get(key)
+                if isinstance(val, str) and val.strip():
+                    setattr(ctx, attr, val.strip())
             # qwen3 是混合思考模型：开思考会把 token 全用在 reasoning，content 为空。
             ctx.enable_thinking = False
             log.info(
-                "工单 %s 未命中标签路由，命中时效信号「%s」→ 兜底开启 tools + research 模板，model=%s max_tokens=%s",
-                issue.get("name"), signal, ctx.model, ctx.max_tokens,
+                "工单 %s 未命中标签路由，命中时效信号「%s」→ 兜底开启 tools + research 模板，model=%s max_tokens=%s provider=%s",
+                issue.get("name"), signal, ctx.model, ctx.max_tokens, ctx.provider or "local",
             )
             if store is not None:
                 store.log_event(
@@ -194,6 +220,7 @@ def resolve_context(
                         "enable_tools": True, "model": ctx.model or "",
                         # 键名刻意不含 token：_safe_payload 会脱敏含 token 的键。
                         "budget": ctx.max_tokens,
+                        "provider": ctx.provider or "local",
                     },
                 )
     return ctx

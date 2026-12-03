@@ -25,6 +25,12 @@ class ExecutionContext:
     enable_thinking: bool = False
     enable_tools: bool = False              # 是否允许 agentic 工具调用（如联网搜索）
     runtime: Optional[dict] = None          # ADV-3 工具运行时：plane/issue/project/states，由 worker 注入
+    # NET-1：路由级 provider 端点；None = 用全局 llm.base_url / llm.api_key。
+    # provider 为显式字符串（如 "deepseek"）时 providers.chat 按其协议翻译思考开关，
+    # 缺省/未知一律按本地 OpenAI 兼容端点处理，避免误伤既有本地路径。
+    base_url: Optional[str] = None
+    api_key: Optional[str] = None
+    provider: Optional[str] = None
 
 
 class Executor(ABC):
