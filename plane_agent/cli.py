@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -239,6 +240,50 @@ def run_once(cfg: dict) -> int:
     return worker.run_once()
 
 
+def _release_token(sem: threading.BoundedSemaphore) -> None:
+    """归还令牌；满额时忽略——多次 webhook 合并为一次唤醒是设计预期。"""
+    try:
+        sem.release()
+    except ValueError:
+        pass
+
+
+def run_watch(
+    cfg: dict,
+    interval: int,
+    *,
+    wakeup_sem: threading.BoundedSemaphore | None = None,
+    lock=None,
+    runner=None,
+) -> None:
+    """常驻轮询循环。webhook 只提供令牌（提前 tick），不改变任何执行判据。
+
+    WH-2 令牌语义：acquire(timeout=interval) 拿令牌 → lock.acquire() 竞争文件锁 →
+    成功才跑 run_once。拿不到锁时把令牌还回去，并独立 sleep 退避，既不丢唤醒也不空转。
+    """
+    sem = wakeup_sem if wakeup_sem is not None else threading.BoundedSemaphore(1)
+    file_lock = lock if lock is not None else _FileLock(_data_dir(cfg) / "agent.lock")
+    run = runner if runner is not None else run_once
+    log = logging.getLogger("plane-agent")
+    while True:
+        got_token = sem.acquire(timeout=interval)
+        if not file_lock.acquire():
+            log.info("另一个 worker 正在跑，本轮跳过")
+            # 令牌原样归还：并发时 webhook 唤醒不丢；下一轮 acquire 会立即拿到。
+            if got_token:
+                _release_token(sem)
+            time.sleep(interval)
+            continue
+        try:
+            n = run(cfg)
+            if n:
+                log.info("本轮处理 %d 条", n)
+        except Exception as exc:  # noqa: BLE001
+            log.error("轮询异常: %s", exc)
+        finally:
+            file_lock.release()
+
+
 def main(argv: list[str] | None = None) -> None:
     _setup_logging()
     parser = argparse.ArgumentParser(prog="plane-agent", description="Plane CE AI worker")
@@ -302,23 +347,35 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.mode == "watch":
         interval = args.interval or int(cfg.get("agent", {}).get("poll_seconds", 15))
-        lock = _FileLock(_data_dir(cfg) / "agent.lock")
         log = logging.getLogger("plane-agent")
         log.info("worker 启动 executor=%s interval=%ds", cfg.get("executor"), interval)
-        while True:
-            if not lock.acquire():
-                log.info("另一个 worker 正在跑，本轮跳过")
-                time.sleep(interval)
-                continue
+
+        # WH-2：令牌容量 1，webhook 多次投递合并成下一轮一次 run_once。
+        wakeup_sem = threading.BoundedSemaphore(1)
+        receiver = None
+        webhook_cfg = cfg.get("webhook") or {}
+        if webhook_cfg.get("enabled"):
+            from .adapter.webhook import WebhookReceiver
+
+            def _wakeup() -> None:
+                _release_token(wakeup_sem)
+
             try:
-                n = run_once(cfg)
-                if n:
-                    log.info("本轮处理 %d 条", n)
+                receiver = WebhookReceiver(
+                    cfg, _wakeup, _data_dir(cfg) / "webhook.db"
+                )
+                receiver.start()
             except Exception as exc:  # noqa: BLE001
-                log.error("轮询异常: %s", exc)
-            finally:
-                lock.release()
-            time.sleep(interval)
+                log.error("webhook 接收器启动失败，退回纯轮询: %s", exc)
+                if receiver is not None:
+                    receiver.stop()
+                receiver = None
+
+        try:
+            run_watch(cfg, interval, wakeup_sem=wakeup_sem)
+        finally:
+            if receiver is not None:
+                receiver.stop()
 
 
 if __name__ == "__main__":

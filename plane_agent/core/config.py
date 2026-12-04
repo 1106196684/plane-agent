@@ -172,6 +172,18 @@ def _default_cfg() -> dict:
             # MAX-1：单次回填上限 4000→2000，配合 4 次调用把 prompt 峰值压在窗口内。
             "max_chars": 2000,
         },
+        # WH-1~4：webhook 接收器。默认关闭，开启后一个端点同时喂唤醒与 SSE。
+        # secret / SSE token 只从环境变量读，不写 config、不入 git。
+        "webhook": {
+            "enabled": False,
+            "port": 8765,
+            # 0.0.0.0 覆盖 Docker 可达的全部宿主接口；生产建议精确绑宿主 LAN IP。
+            "bind": "0.0.0.0",
+            "secret_env": "PLANE_WEBHOOK_SECRET",
+            "sse_token_env": "PLANE_AGENT_SSE_TOKEN",
+            # 空 = 从 plane.base_url 推导；跨源访问需显式列出 Plane 页面源。
+            "allowed_origins": [],
+        },
         "routes": [],
     }
 

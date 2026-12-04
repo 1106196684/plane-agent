@@ -193,6 +193,22 @@ web_search:
   max_chars: 2000           # MAX-1：单次回填上限 4000→2000，配合 4 次调用控 prompt 峰值
                             # 注：来源清单计入此上限；超长时只压缩清单条目数，不删除清单（V2-B1）
 
+# ---- Webhook 接收器（WH-1~4，默认关闭）----
+# 一个内嵌 HTTP 服务同时喂两个消费者：POST /webhook 提前 tick 一轮 run_once；
+# GET /events 用 SSE 推浏览器刷新看板。不开时 agent 行为与旧版完全一致（纯轮询）。
+webhook:
+  enabled: false
+  port: 8765
+  # 0.0.0.0 = 全接口；生产建议精确绑宿主 LAN IP（如 192.168.31.13）缩小暴露面。
+  # 不能绑 127.0.0.1：Plane 容器经 host.docker.internal 到的是宿主 LAN IP。
+  bind: "0.0.0.0"
+  # 只写环境变量名，不写密钥本身；secret 与 token 都不入 config.json / git / 日志。
+  # 创建 Plane webhook 时 secret 只在 CSV 里出现一次，当场存进 PLANE_WEBHOOK_SECRET。
+  secret_env: "PLANE_WEBHOOK_SECRET"
+  sse_token_env: "PLANE_AGENT_SSE_TOKEN"
+  # SSE 的 Origin 白名单；留空 = 从 plane.base_url 推导（如 http://localhost:8080）。
+  allowed_origins: []
+
 # ---- 路由规则：标签 → 模型 + prompt 模板 ----
 # 工单命中的标签（含其中一个即命中），按顺序匹配第一条。
 # 未命中任何规则 → 用 llm.default_model + prompts/default.md

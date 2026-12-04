@@ -1,5 +1,26 @@
 # 变更说明
 
+## v0.8.1-alpha · 2026-12-04 · Webhook 双需求批：一个事件源喂两个消费者（WH-1~5）
+
+基线 HEAD `583db9e`（V2 架构批，已推送）。需求：① webhook 叫醒 agent 提速感知；② SSE 推浏览器替代油猴 10 秒轮询。**一个事件源、一个接收器、两个消费者**——Plane 只建 1 个 webhook，agent 内嵌 1 个接收器（两端点），不为两个需求各配一套验签/进程。已按产品会话评审修订的 P0-1/P0-2/P1-3/P1-4 硬约束逐条落地。
+
+**部署期发现的协议偏差（已修，必须留在变更记录）**：产品方案 v2.1 假设 payload 带 `event_id`、事件名点号式（`workitem.updated`）。实机 Plane v1.5.1 是 v1 事件模型——payload **无 `event_id`**、事件名为 `issue`/`issue_comment`/`cycle`/`module`/`project` + `action`，订阅用 5 个布尔开关。接收器原实现强制要求 `event_id`，真实事件会全被 400 拒掉。修复：`dedupe_key()` 优先用 `event_id`（兼容 v2），无则用 payload 规范化 JSON 的 SHA256（同一事件重试 payload 一致、不同事件不同）；`X-Plane-Delivery` 每次都变明确不用。另新增 `watch_run.py`（计划任务入口，从注册表补读 TAVILY/webhook secret/SSE token 三个用户级变量后调 `cli.main(["watch"])`），避免计划任务进程读不到用户环境变量导致接收器启动失败。
+
+- **WH-1 接收器**：新增 `adapter/webhook.py`，标准库 `ThreadingHTTPServer`（零三方依赖）。`POST /webhook` 读 raw body 算 HMAC-SHA256 与 `X-Plane-Signature` 裸 hex 用 `compare_digest` 比对，不符 401；只做验签 + `event_id` 去重 + 发令牌，立即 200，**不在 HTTP 线程跑 LLM**。`GET /healthz` 存活探测。绑定 `0.0.0.0`（或精确 LAN IP），不绑回环。
+- **WH-2 令牌链路**：`cli.py` 抽出 `run_watch()`，watch 循环改 `BoundedSemaphore(1)` 令牌语义——`acquire(timeout=interval)` 拿令牌 → `_FileLock` 竞争 → 成功才跑 `run_once`。拿不到锁时令牌原样归还并独立 sleep 退避，既不丢唤醒也不空转（裸 Event 会持续 set 导致忙循环）。webhook 只提前 tick，**所有执行判据（状态闸门/资源闸门/租约/水位线）不变**。
+- **WH-3 去重隔离**：`EventDedupe` 用自己的 SQLite 文件、独立连接、`threading.Lock`、WAL、`busy_timeout=5000`，与 `StateStore` 完全隔离。`event_id` 跨重试稳定（不用每次都变的 `X-Plane-Delivery`）；7 天 TTL 清理与判重在同一把锁内，并发不报 `database is locked`。
+- **WH-4 SSE**：`GET /events` token + Origin 双重校验（403），CORS 放行 Plane 页面源，只广播「有变化」不带业务数据。油猴脚本 `plane-autorefresh.user.js` 升 0.6-sse：优先 EventSource，走既有 `triggerReload()`（busy check / 滚动保持 / 800ms 防抖）；SSE 连续失败 3 次回退 10 秒轮询，30 秒后重连、成功恢复推送；token 从 localStorage 读，不入脚本源码。
+- **WH-5 配置**：`config.example.yaml` + `core/config.py:_default_cfg` 加 `webhook.enabled/port/bind/secret_env/sse_token_env/allowed_origins`，默认 `enabled: false`。secret 与 SSE token 只从环境变量读，不写 config、不入 git、不进日志。
+
+**验证**：`check_all` 六步全绿（84 文件 AST / 410 单测 / 20/20 评测 / prompt 9 项 / diff 无输出 / 86 文件凭据零命中）；`pytest` 410 passed + 57 subtests。新增 `tests/test_webhook.py` 14 项（验签 401 / 幂等 / delivery 变化仍去重 / TTL 并发 / SSE token+Origin / 广播 / 令牌不空转与归还 / 满额合并）。真实 HTTP 自测：合法签名 200 + 唤醒 1 次、错签名 401 不唤醒、healthz 200。
+
+**边界与待部署**（未在代码层完成，需用户配合）：
+1. Plane 侧 `plane.env` 加 `WEBHOOK_ALLOWED_HOSTS=host.docker.internal`（或 `WEBHOOK_ALLOWED_IPS=192.168.31.13`）并**重启 plane-api + worker**；创建 1 个 workspace 级 webhook，secret 只在 CSV 出现一次，当场存进环境变量 `PLANE_WEBHOOK_SECRET`。
+2. Windows 防火墙入站规则 `plane-agent-webhook` 只放行 DockerNAT 网段（`172.20.160.0/20`、`172.30.48.0/20`）+ 本机回环。
+3. **先禁用**计划任务 `Plane Agent Worker`（once，只禁用不删），再启用 `watch` 常驻；两进程并存会抢 mtime 语义的 `_FileLock`。
+4. 油猴脚本 SSE URL 写入 localStorage（含 token），环境变量 `PLANE_AGENT_SSE_TOKEN` 设同一 token。
+5. 未跑真机 Plane/LM Studio 端到端；`enabled: false` 默认关闭，未部署前 agent 行为与旧版一致。
+
 ## v0.8.0-alpha · 2026-12-04 · V2 架构批：运行结局收口 + 能力上限（B1D1）
 
 基线 HEAD `8efd4f2`（SRC 批）。两件事：**把「一轮怎么结束」从散落 6 处收成 1 处**，**把「提取内容」从摘要拼凑变成网页正文**。行为等价性由 394 项单测 + 20 条评测保证；本批不换模型、不上向量库、不碰附件链。
