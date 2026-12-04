@@ -1,5 +1,36 @@
 # 变更说明
 
+## v0.8.0-alpha · 2026-12-04 · V2 架构批：运行结局收口 + 能力上限（B1D1）
+
+基线 HEAD `8efd4f2`（SRC 批）。两件事：**把「一轮怎么结束」从散落 6 处收成 1 处**，**把「提取内容」从摘要拼凑变成网页正文**。行为等价性由 394 项单测 + 20 条评测保证；本批不换模型、不上向量库、不碰附件链。
+
+### 一、结构性：运行结局模型（消除补丁式演化的物理载体）
+
+诊断：`worker.py` 1854 行（占全仓 29%），`handle_issue` 单方法 410 行，其中 5 条失败分支（缺信息 / 能力不足 / 弃答 / 过短 / 校验失败）**各自重复同一组四步**「写摘要 → 发评论 → 回退状态 → 抛出」，再加 1 条异常分支。`run_once` 里两条失败路径又各重复约 20 行失败计数。每新增一种失败模式就再抄一遍——这是 bug 越修越多的直接来源。
+
+- **新增 `core/outcome.py`**：`Outcome` 不可变数据类，把「这一轮以什么方式结束」声明成字段（kind / output / comment_html / direct_comment / memory_status / memory_error / state_event / skip_reason / progress_fail / guard_state），不含判断逻辑。
+- **新增 `Worker._settle()`**：失败/移交路径的唯一收尾出口，顺序固定为 摘要 → 进度 → 评论 → 状态 → 抛出，与历史行为逐条对齐。5 条分支 + 异常分支全部改走它；`raise SkipIssue` 全仓只剩 1 处（在 `_settle` 内）。
+- **新增 `Worker._record_failure()`**：`SkipIssue` 与 `Exception` 两条失败计数路径的唯一实现，参数化两处真实差异（`is_agent_failure` / `skipped`），`done` 与 `seen_updated_at` 条件与原分支逐字等价。
+- **`handle_issue` 拆为五阶段**：`_preflight`（描述/能力边界）→ `_resolve_flow_states` → `_open_progress` → `_prepare_execution`（路由/运行时/模型）→ `_execute`（心跳/日志/异常收尾）→ `_evaluate`（弃答前置修正/过短守卫/修正轮/advisory）→ `_deliver`（结论+状态同事务入 outbox）。主流程从 410 行降到约 20 行编排，最大方法从 410 行降到 126 行。
+- **新增 `core/progress.py` / `core/conclusion.py`**：进度评论（170 行）与结论文案/指纹/移交文案（105 行）从 worker 移出，二者不依赖 Worker 实例状态。`worker.py` 保留同名 re-export，既有导入路径与测试不受影响。
+- **advisory 收口**：SEQ-4 / DATE-3 / INJ-1 三条 advisory 原本各写一段「检查 → log_event → log.warning」，收成 `_run_advisories()` 单一入口；`run_once` 的两轮遍历改用 `_iter_bot_issues()`，两处 `needs_human` 通知改用 `_emit_notice()`。
+
+### 二、能力：搜索正文（B1）——能力上限的真实卡点
+
+诊断（实测）：`web_search.py` 把 Tavily `include_raw_content` 写死 `False`，每条只回 500 字摘要、单次上限 2000 字。所谓「提取内容」实为摘要拼凑——这是 GROWTH-24 交付质量差的根源，不是缺工具。
+
+- **打开正文**：`web_search.include_raw_content` 默认 `true`（可显式关回旧行为）。实测同一次搜索：开关关闭时 3 条结果 `raw_content` 长度均为 0；打开后为 2027 / 1967 / 16630 字。
+- **按查询选段而非截断**：新增 `_pick_paragraphs()`——把正文按段落切分，用查询词命中数打分（中文 2-8 字片段 + 英文/数字词，纯确定性不依赖分词库），优先保留高分段再回填原文顺序，结果仍受 `result_chars`（默认 500）约束。避免 16630 字正文被从头截断、真正相关的中段反而丢失。
+- **来源清单防污染**：结果末尾追加 `来源清单（仅检索结果顶层 URL…）`；`llm.py` 的 `runtime["source_urls"]` 改为优先调 `web_search.result_sources()` 只读清单，没有清单（旧格式/降级文本）才退回全文抽取。否则正文里的无关外链会污染证据链并触发 INJ-1 advisory。
+- **清单超长降级修复（执行会话审查发现）**：原实现在清单长度超过 `max_chars` 一半时**整段删除清单**，导致 `result_sources()` 返回 0 → `llm.py` 回退全文抽取 → 正文节选里的无关外链重新混入 `source_urls`，恰好绕过本条防污染设计（实测 5 条 URL 各 220 字符即触发）。改为清单始终保留、只截断条目数并显式标注省略数；单条 URL 就超预算时保留完整 URL，不产出失效的截断链接。新增 `test_long_urls_keep_manifest_without_body_pollution` 与 `test_single_oversized_url_kept_whole` 锁定该回归点。同步修正 `config.example.yaml` 注释——清单计入 `max_chars`，与实现一致。
+- **提示词对齐**：`prompts/research.md` 新增一条——优先引用「正文节选」里的具体事实，标注链接只能用「来源清单」，不得使用正文里出现的其他链接。
+
+### 三、安全：memory 注入包裹（D1）
+
+`llm.py:141` 把历史摘要 `memory_block` 直接拼进 user message，未走 `enclose_untrusted`——而工单标题/描述/工具返回都包了。摘要是上一轮模型产出（可能复述过搜索结果里的指令），属二阶注入面。本批统一包裹，并补测试锁定。
+
+**验证**：`check_all` 六步全绿（82 文件 AST / 396 单测 / 20/20 评测 / prompt 9 项 / diff-check 无输出 / 84 文件凭据零命中）。新增 `tests/test_web_search_raw.py` 9 项（正文选段 / 来源清单隔离 / 旧格式回退 / 开关关闭回旧行为 / 单条预算 / 总量严格不超 / 长 URL 清单保留 / 单条超长 URL 保完整），`test_memory.py` 增 1 项（摘要必须落在不可信包裹内）。**边界**：未跑真机 Plane/LM Studio 全链路；「模型是否真按正文写」属概率行为，代码层通过 ≠ 真机必然变好。
+
 ## v0.7.10-alpha · 2026-12-04 · 来源链接收口（SRC-1~4）
 
 基线 HEAD `dcd72bd`（SM 状态机收口批）。根治「搜索有 URL → 生成丢弃 → verifier 不查 → 追问路径无证据」的四段断裂，不重做 SM/RT/INJ，不新增 LLM self-judge，不碰附件下载能力链。

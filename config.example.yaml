@@ -186,8 +186,12 @@ web_search:
   deepseek_api_key: ""      # deepseek 搜索 key；或留空用 DEEPSEEK_SEARCH_API_KEY
   search_depth: "basic"     # basic | advanced（仅 tavily；advanced 更准但更慢/更贵）
   max_results: 5
-  result_chars: 500         # 每条结果正文截断长度
+  # V2-B1：拉取网页正文，而非只拿 500 字摘要。
+  # 关掉（false）退回旧行为：只有搜索摘要，交付内容会明显变薄。
+  include_raw_content: true
+  result_chars: 500         # 每条结果回填给模型的正文预算（选段后仍受此约束）
   max_chars: 2000           # MAX-1：单次回填上限 4000→2000，配合 4 次调用控 prompt 峰值
+                            # 注：来源清单计入此上限；超长时只压缩清单条目数，不删除清单（V2-B1）
 
 # ---- 路由规则：标签 → 模型 + prompt 模板 ----
 # 工单命中的标签（含其中一个即命中），按顺序匹配第一条。

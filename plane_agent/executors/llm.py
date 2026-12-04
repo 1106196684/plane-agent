@@ -133,12 +133,18 @@ class LLMExecutor(Executor):
             )
 
         for attempt in range(2):
+            # V2-D1：历史摘要是上一轮模型产出（可能复述过搜索结果的指令），
+            # 与工单标题/描述同属不可信内容，必须统一包裹。此前它是唯一漏网面。
+            memory_block_safe = (
+                input_guard.enclose_untrusted(memory_block, marker_key)
+                if memory_block else ""
+            )
             messages = [
                 {"role": "system", "content": system},
                 {
                     "role": "user",
                     "content": (
-                        f"{date_block}{memory_block}工单标题："
+                        f"{date_block}{memory_block_safe}工单标题："
                         f"{input_guard.enclose_untrusted(str(issue['name']), marker_key)}\n\n"
                         f"工单描述：\n{input_guard.enclose_untrusted(issue_to_text(issue), marker_key)}"
                     ),
@@ -352,9 +358,17 @@ class LLMExecutor(Executor):
                             runtime.setdefault("tool_calls_done", []).append(name)
                             # SRC-1.3：搜索全文只在内存里过一遍，runtime 只保留 URL。
                             # SRC-1/2/3/4 共用这一份，避免多处各抽一次导致口径漂移。
+                            # V2-B1：优先读「来源清单」——正文摘录里的链接不算本轮来源，
+                            # 否则 raw_content 打开后无关外链会污染证据链并触发 INJ-1 advisory。
+                            # 没有清单（旧格式/降级文本）时才退回全文抽取。
                             if name == "web_search":
+                                from ..tools.web_search import result_sources
+
+                                found = result_sources(str(result))
+                                if not found:
+                                    found = extract_source_urls(str(result))
                                 merged = list(runtime.get("source_urls") or [])
-                                merged.extend(extract_source_urls(str(result)))
+                                merged.extend(found)
                                 runtime["source_urls"] = extract_source_urls(merged)
                         exec_failed = str(result).startswith("工具执行失败")
                         emit("tool_result", {

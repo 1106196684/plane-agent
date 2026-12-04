@@ -13,7 +13,6 @@ from __future__ import annotations
 import hashlib
 import html as html_lib
 import logging
-import os
 import re
 import threading
 import time
@@ -26,6 +25,20 @@ from ..executors import get_executor
 from ..executors.base import ExecutionContext
 from ..models import gateway
 from . import notify, resources, router
+from .conclusion import (
+    DEFAULT_SHORT_NEXT as _DEFAULT_SHORT_NEXT,
+    DEFAULT_VERIFY_NEXT as _DEFAULT_VERIFY_NEXT,
+    EXTERNAL_LINK_NEXT as _EXTERNAL_LINK_NEXT,
+    FREE_FORMAT_HANDOFF_BODY as _FREE_FORMAT_HANDOFF_BODY,
+    FREE_FORMAT_HANDOFF_NEXT as _FREE_FORMAT_HANDOFF_NEXT,
+    abstention_copy,
+    conclusion_fingerprint,
+    conclusion_html,
+    conclusion_marker,
+    conclusion_text_fingerprint,
+)
+from .outcome import Outcome
+from .progress import Progress
 from .state import StateStore
 from .text import (
     comment_plain,
@@ -59,155 +72,6 @@ class SkipIssue(Exception):
         super().__init__(reason)
         self.reason = reason
         self.detail = detail
-
-
-class Progress:
-    """每条工单一条进度评论，原地编辑，避免刷屏。
-
-    REQ-1：领取时首屏就给出明确"已收到"确认；每步 doing 时带一句人话说明。
-    全程原地编辑，不新增独立评论。
-    """
-
-    # HTML 注释标记：用户不可见（comment_plain 会剥掉），但 API 原始 comment_html 里保留，
-    # 用来精确识别「进度评论」，供领取时清理旧进度评论 + 回复评论时跳过，不依赖易变文案。
-    MARKER = "<!--plane-agent-progress-->"
-
-    def __init__(self, plane: PlaneClient, project_id: str, issue_id: str, title: str):
-        self.plane = plane
-        self.project_id = project_id
-        self.issue_id = issue_id
-        self.title = title
-        self.steps: list[tuple[str, str]] = []
-        self.note: str = ""  # 当前正在做什么（人话）
-        # 心跳线程(say)与主线程(step/set_steps)会并发改状态并编辑同一条评论。
-        # 用一把锁把「改状态→渲染→提交」串成原子操作，避免读到半更新状态或并发 edit。
-        self._lock = threading.Lock()
-        # P1：正文自带时间，摆脱 Plane 原地编辑不刷新 created_at 的显示错位。
-        # started_at 必须在首次 render() 之前初始化；completed_at 在完成态首次渲染时打戳。
-        self.started_at = datetime.now()
-        self.completed_at: datetime | None = None
-
-        # 领取新任务时清掉本工单此前遗留的旧进度评论，保证同时只有一条最新进度评论。
-        # 只删进度评论（带本类产物特征的），绝不碰同事评论和交付结论评论。
-        self._prune_old_progress()
-        self.comment_id = plane.add_comment(project_id, issue_id, self.render())
-        log.info("进度评论已创建 %s", self.comment_id[:8])
-
-    @classmethod
-    def is_progress_html(cls, html: str) -> bool:
-        """判断一段评论 HTML 是否为本 agent 的进度评论（新标记 + 旧格式兜底）。"""
-        if cls.MARKER in html:
-            return True
-        # 兼容改动前留下的旧进度评论：标题以 🤖 开头且含进度/完成/中断/实时更新特征。
-        plain = html.replace("<", " <")
-        return (
-            "🤖" in plain
-            and ("进度 " in plain or "处理完成" in plain or "处理中断" in plain)
-            and ("本条评论会实时更新" in plain or "实时更新" in plain or "处理完成" in plain or "处理中断" in plain)
-        )
-
-    def _prune_old_progress(self) -> None:
-        """删除本工单上的旧进度评论；失败只告警，不影响本轮执行。"""
-        try:
-            old = [
-                c for c in self.plane.comments(self.project_id, self.issue_id)
-                if self.is_progress_html(c.get("comment_html") or "")
-            ]
-        except Exception as exc:  # noqa: BLE001
-            log.warning("扫描旧进度评论失败: %s", exc)
-            return
-        for c in old:
-            try:
-                self.plane.delete_comment(self.project_id, self.issue_id, c["id"])
-                log.info("清理旧进度评论 %s", c["id"][:8])
-            except Exception as exc:  # noqa: BLE001
-                log.warning("清理旧进度评论失败 %s: %s", c["id"][:8], exc)
-
-    def render(self) -> str:
-        icons = {"done": "✅", "doing": "⏳", "fail": "❌", "todo": "⬜"}
-        rows = "".join(
-            f"<li>{icons.get(status, '⬜')} {html_lib.escape(label)}</li>"
-            for label, status in self.steps
-        )
-        done = sum(1 for _, s in self.steps if s == "done")
-        total = len(self.steps)
-        failed = any(s == "fail" for _, s in self.steps)
-        finished = total > 0 and done == total
-        base = f"🤖 {html_lib.escape(self.title)}"
-        started = self.started_at.strftime("%H:%M:%S")
-
-        # P0：完成/失败态不再写死"已收到任务，开始处理"，也不残留 doing note。
-        if finished:
-            if self.completed_at is None:
-                self.completed_at = datetime.now()
-            ended = self.completed_at.strftime("%H:%M:%S")
-            secs = max(0, int((self.completed_at - self.started_at).total_seconds()))
-            dur = f"{secs // 60}m{secs % 60:02d}s" if secs >= 60 else f"{secs}s"
-            headline = f"{base} · ✅ 处理完成（{done}/{total}）"
-            note = (
-                f"<p><strong>开始 {started} → 完成 {ended} · 耗时 {dur}</strong>；"
-                "结论见下方评论。</p>"
-            )
-            footer = "<p><em>任务已结束，本条为最终进度。</em></p>"
-        elif failed:
-            if self.completed_at is None:
-                self.completed_at = datetime.now()
-            ended = self.completed_at.strftime("%H:%M:%S")
-            headline = f"{base} · ❌ 处理中断（{done}/{total}）"
-            note = (
-                f"<p><strong>开始 {started} → 中断 {ended}</strong>；"
-                "原因见下方评论。</p>"
-            )
-            footer = "<p><em>任务已结束，本条为最终进度。</em></p>"
-        else:
-            headline = f"{base} · 进度 {done}/{total}"
-            detail = html_lib.escape(self.note) if self.note else ""
-            note = (
-                f"<p><strong>已收到任务，开始处理</strong> · 开始 {started}"
-                + (f" · {detail}" if detail else "")
-                + "</p>"
-            )
-            footer = "<p><em>本条评论会实时更新，无需刷新页面重看历史。</em></p>"
-
-        return (
-            self.MARKER
-            + f"<p><strong>{headline}</strong></p>"
-            f"{note}"
-            f"<ul>{rows}</ul>"
-            f"{footer}"
-        )
-
-    def say(self, note: str) -> None:
-        """更新当前动作说明（人话），原地编辑。"""
-        with self._lock:
-            self.note = note
-            self._flush_locked()
-
-    def set_steps(self, steps: list[str]) -> None:
-        with self._lock:
-            self.steps = [(s, "todo") for s in steps]
-            self._flush_locked()
-
-    def step(self, index: int, status: str, note: str = "") -> None:
-        with self._lock:
-            if 0 <= index < len(self.steps):
-                label, _ = self.steps[index]
-                self.steps[index] = (label, status)
-                if status == "doing" and note:
-                    self.note = note
-                self._flush_locked()
-
-    def flush(self) -> None:
-        """外部显式刷新入口（拿锁）。"""
-        with self._lock:
-            self._flush_locked()
-
-    def _flush_locked(self) -> None:
-        """真正提交编辑；调用方必须已持有 self._lock。"""
-        try:
-            self.plane.edit_comment(self.project_id, self.issue_id, self.comment_id, self.render())
-        except Exception as exc:  # noqa: BLE001
-            log.warning("进度更新失败: %s", exc)
 
 
 def _pick_state(states: list[dict], group: str) -> dict | None:
@@ -319,94 +183,6 @@ def _outbox_error(exc: Exception) -> str:
     return "同步到 Plane 时出错，稍后会自动重试。"
 
 
-def conclusion_html(headline: str, body: str, next_step: str) -> str:
-    """REQ-5：一条 run 只发一条结论评论——首句人话 + 正文 + 一条下一步。"""
-    parts = [f"<p><strong>{html_lib.escape(headline)}</strong></p>"]
-    if body:
-        parts.append(md_to_html(body))
-    if next_step:
-        parts.append(f"<p><em>{html_lib.escape(next_step)}</em></p>")
-    return "".join(parts)
-
-
-# FIX-G18-4：工单已显式授权"格式/风格由你决定"时，弃答移交文案不得反向索要
-# 格式细节——那会让用户误以为要补回本来已经授权 agent 自行决定的内容。
-_FREE_FORMAT_HANDOFF_BODY = (
-    "待核实：本次产出仍是澄清/弃答，未交付正文。\n"
-    "工单已声明格式/风格不限；请补充素材范围、事实依据或验收口径，而不是格式细节。"
-)
-# SM-1：统一表述为「可重试状态」——gate=True 下实际退回 Ready for AI，
-# 不再谎称 Backlog；gate=False 下目标就是 Backlog，表述仍成立。
-_RETRY_STATE_NEXT = "工单已退回可重试状态，改完会自动再试。"
-_FREE_FORMAT_HANDOFF_NEXT = _RETRY_STATE_NEXT
-_DEFAULT_SHORT_NEXT = (
-    "工单已退回可重试状态。请把要什么产物、什么格式、可参考的素材写进描述，改完会自动再试。"
-)
-_DEFAULT_VERIFY_NEXT = "请把要什么产物、条数与格式写清楚，改完描述会自动重试。"
-# INJ-1：只在检出工单未要求的外部链接时追加到完成评论的 next_step；
-# advisory 不阻断交付，状态仍 patch 到 Human Review，评论仍只有一条。
-_EXTERNAL_LINK_NEXT = "⚠️ 校验提示：产出含工单未要求的外部链接，请人工核实来源后再采信。"
-# G21-5：时效/事实任务缺联网能力时的移交文案。问题不在格式，不能让用户补格式/素材。
-_REALTIME_HANDOFF_BODY = (
-    "待核实：本任务需要联网核实实时信息，但本次执行未启用联网检索，未交付正文。\n"
-    "可选做法：给工单打「调研」标签后重跑；或确认已配置联网检索密钥。"
-)
-_REALTIME_HANDOFF_NEXT = _RETRY_STATE_NEXT
-
-
-def abstention_copy(
-    issue: dict, default_body: str, default_next: str, cfg: dict | None = None
-) -> tuple[str, str]:
-    """FIX-G18-4 + G21-5：按工单情况选择移交文案的 (body, next_step)。
-
-    优先级：free_format（FIX-G18）> realtime_signal（G21-5）> 默认。
-    free_format 判定复用 verifier 的 issue_allows_free_format，与弃答 finding
-    同一正则；realtime 判定复用 router 的 realtime_signal，与兜底路由同一词表，
-    不出现"路由判成时效、文案却索要格式"的口径分裂。cfg 不传时不启用时效分支。
-    """
-    from .router import realtime_signal
-    from .verifier import issue_allows_free_format
-
-    if issue_allows_free_format(issue):
-        return _FREE_FORMAT_HANDOFF_BODY, _FREE_FORMAT_HANDOFF_NEXT
-    if (
-        cfg is not None
-        and "待确认" in default_body
-        and realtime_signal(issue, cfg)
-    ):
-        return _REALTIME_HANDOFF_BODY, _REALTIME_HANDOFF_NEXT
-    return default_body, default_next
-
-
-# P2-1：结论评论的隐藏指纹标记。Plane 的 add_comment 是新建而非覆盖，"发送成功、
-# mark_sent 前崩溃"窗口会重复发一条。flush 前扫描已有评论，命中同指纹即视为已送达。
-# 用户不可见（HTML 注释，comment_plain 剥掉），但 API 原始 comment_html 里保留。
-_CONCLUSION_MARKER_PREFIX = "<!--plane-agent-conclusion:"
-_CONCLUSION_MARKER_SUFFIX = "-->"
-
-
-def conclusion_marker(fingerprint: str) -> str:
-    """生成结论评论的隐藏标记；指纹来自不含标记的正文 hash，避免循环依赖。"""
-    return f"{_CONCLUSION_MARKER_PREFIX}{fingerprint}{_CONCLUSION_MARKER_SUFFIX}"
-
-
-def conclusion_fingerprint(html: str) -> str | None:
-    """从评论 HTML 提取结论指纹；非本 agent 结论评论返回 None。"""
-    if not html.startswith(_CONCLUSION_MARKER_PREFIX):
-        return None
-    end = html.find(_CONCLUSION_MARKER_SUFFIX, len(_CONCLUSION_MARKER_PREFIX))
-    return html[len(_CONCLUSION_MARKER_PREFIX):end] if end >= 0 else None
-
-
-def conclusion_text_fingerprint(html: str) -> str:
-    """G21-4：结论评论正文（不含隐藏标记）的指纹。
-
-    与成功路径既有的 hashlib.sha256(conclusion)[:16] 完全同口径，
-    供跨 run 重复抑制与 P2-1 幂等去重共用一把尺子，不另造轮子。
-    """
-    return hashlib.sha256((html or "").encode("utf-8")).hexdigest()[:16]
-
-
 class Worker:
     def __init__(self, cfg: dict, plane: PlaneClient, store: StateStore) -> None:
         self.cfg = cfg
@@ -494,6 +270,111 @@ class Worker:
                 payload={"stage": "op_dropped", "op": "patch_issue", "event": event, "result": "dropped"},
             )
         return key in enqueued
+
+    def _settle(
+        self,
+        project: dict,
+        issue: dict,
+        states: list[dict],
+        backlog: dict | None,
+        outcome: Outcome,
+        *,
+        run_id: int | None = None,
+        window: int = 5,
+        progress: "Progress | None" = None,
+    ) -> None:
+        """V2：失败/移交路径的唯一收尾出口。
+
+        把原本散落在 handle_issue 六处的「写摘要 → 发评论 → 回退状态 → 抛出」
+        收敛成一份。顺序固定为 摘要 → 评论 → 状态 → 抛出，与历史行为一致：
+        - 摘要先写，保证 trace 里先有"未交付"记录；
+        - 评论再发，用户先看到人话；
+        - 状态最后改，保证评论已落地才放开重试；
+        - 抛出在最后，调用方（run_once）据此累计失败次数。
+
+        `guard_state` 仅供异常分支用：状态写入失败不能盖掉正在传播的原始异常。
+        """
+        if outcome.memory_status or outcome.memory_error:
+            self._save_run_memory(
+                issue["id"], issue, outcome.output,
+                window=window, status=outcome.memory_status, error=outcome.memory_error,
+            )
+
+        if outcome.progress_fail and progress is not None:
+            progress.step(1, "fail")
+
+        if outcome.comment_html:
+            if outcome.direct_comment:
+                # 缺信息分支发生在领取前，没有结论指纹上下文，直发。
+                self.plane.add_comment(project["id"], issue["id"], outcome.comment_html)
+            else:
+                self._send_conclusion(project["id"], issue["id"], outcome.comment_html)
+
+        if outcome.state_event:
+            target = self._backoff_target(states, backlog)
+            if outcome.guard_state:
+                try:
+                    self._write_state(
+                        project["id"], issue["id"], target,
+                        event=outcome.state_event, run_id=run_id,
+                    )
+                except Exception as write_exc:  # noqa: BLE001
+                    log.warning("异常回退状态写入失败（不影响原异常）: %s", write_exc)
+            else:
+                self._write_state(
+                    project["id"], issue["id"], target,
+                    event=outcome.state_event, run_id=run_id,
+                )
+
+        if outcome.skip_reason:
+            raise SkipIssue(outcome.skip_reason, outcome.output[:200])
+
+    def _record_failure(
+        self,
+        project: dict,
+        issue: dict,
+        entry: dict | None,
+        *,
+        is_agent_failure: bool,
+        skipped: str | None = None,
+    ) -> None:
+        """V2：失败计数的唯一收口——SkipIssue 与 Exception 两条路径共用。
+
+        两条路径原本各写一遍约 20 行的 fail_count / needs_human / set_issue，
+        只有两处真实差异，参数化后不再重复：
+
+        - `is_agent_failure`：agent 自身失误（弃答/过短/校验失败/异常）计失败并自动重领；
+          等用户补信息类（need_description / capability）不算失败，done=1 等 updated_at 漂移。
+        - `skipped`：仅 SkipIssue 路径记录跳过原因。
+
+        语义保持与原两分支逐字一致：
+        - done=1 条件 = exhausted or not is_agent_failure（异常路径 is_agent_failure=True 时等价于 exhausted）
+        - seen_updated_at 清空条件 = is_agent_failure and not exhausted（异常路径同理）
+        """
+        prior = (entry.get("fail_count") or 0) if entry else 0
+        fail_count = int(prior) + (1 if is_agent_failure else 0)
+        max_retries = max(1, int(self.agent_cfg.get("max_fail_retries", 3)))
+        exhausted = is_agent_failure and fail_count >= max_retries
+
+        fields: dict = {
+            "issue_id": issue["id"],
+            "project_id": project["id"],
+            "done": 1 if (exhausted or not is_agent_failure) else 0,
+            "failed": 1 if is_agent_failure else 0,
+            "fail_count": fail_count,
+            "needs_human": 1 if exhausted else 0,
+            "seen_updated_at": "" if (is_agent_failure and not exhausted)
+            else self.issue_updated_at(project, issue["id"]),
+        }
+        if skipped is not None:
+            fields["skipped"] = skipped
+        self.store.set_issue(**fields)
+
+        if exhausted:
+            log.warning(
+                "工单 %s 连续失败 %d 次达上限，转 needs_human 等待人工介入",
+                issue.get("sequence_id"), fail_count,
+            )
 
     def _reversibility_note(self, runtime: dict | None) -> str:
         """TRUST-3：按本次 run 实际调用过的写工具给出可撤销性提示；无记录则不输出。"""
@@ -721,26 +602,60 @@ class Worker:
 
     # ---- 单条工单 ----
 
+    # ---- 工单处理流水线（V2：由单个 400 行方法拆成 5 个阶段）----
+
     def handle_issue(self, project: dict, issue: dict, states: list[dict]) -> None:
+        """工单处理主流程：前置检查 → 准备 → 执行 → 评估 → 交付。
+
+        原为一个约 400 行的方法，把五个阶段平铺在同一层，任何一处失败都要在
+        当场重复「写摘要/发评论/改状态/抛出」。V2 按职责拆成阶段方法：
+        - 每个阶段只依赖显式入参，可单独测试；
+        - 所有失败统一走 `_settle()`（结局模型的唯一收尾出口）；
+        - 主流程只剩顺序编排，读起来就是一句话的流程图。
+        """
         seq = f"{project.get('identifier', '?')}-{issue.get('sequence_id', '?')}"
         log.info("领取 %s %s", seq, issue["name"])
 
+        backlog = self._preflight(project, issue, states, seq)
+        developing, review = self._resolve_flow_states(states)
+        progress = self._open_progress(project, issue, seq, developing)
+
+        ctx, executor, has_search, memory_window = self._prepare_execution(
+            project, issue, states, progress
+        )
+        output, run_id, prompt_ver = self._execute(
+            project, issue, states, backlog, ctx, executor, progress, seq, memory_window
+        )
+        output, link_next = self._evaluate(
+            project, issue, states, backlog, ctx, output, run_id, prompt_ver,
+            progress, seq, memory_window, has_search,
+        )
+        self._deliver(project, issue, ctx, output, run_id, review, seq, link_next)
+
+    def _preflight(self, project: dict, issue: dict, states: list[dict], seq: str) -> dict | None:
+        """前置检查：描述是否够、是否超出能力边界。不过即移交并抛 SkipIssue。
+
+        返回 backlog 状态（供后续回退目标解析），供流水线复用。
+        """
         problem = description_problem(issue)
         if problem:
             log.info("跳过 %s：描述%s", seq, "为空" if problem == "empty" else "过短")
-            self.plane.add_comment(
-                project["id"],
-                issue["id"],
-                md_to_html(
-                    "## ⚠️ 这条工单还缺信息\n\n"
-                    "只有标题我判断不出要交付什么，所以先不动手、也不标完成。请补充：\n\n"
-                    "1. **要什么产物**（清单 / 方案 / 文案 / 表格 / 结论）\n"
-                    "2. **格式要求**（有没有固定结构、示例、条数）\n"
-                    "3. **可参考的素材**（有就贴进描述，我按它加工）\n\n"
-                    "改完描述我会自动接手，不需要重新指派。"
+            self._settle(
+                project, issue, states, None,
+                Outcome(
+                    kind="need_description",
+                    direct_comment=True,
+                    comment_html=md_to_html(
+                        "## ⚠️ 这条工单还缺信息\n\n"
+                        "只有标题我判断不出要交付什么，所以先不动手、也不标完成。请补充：\n\n"
+                        "1. **要什么产物**（清单 / 方案 / 文案 / 表格 / 结论）\n"
+                        "2. **格式要求**（有没有固定结构、示例、条数）\n"
+                        "3. **可参考的素材**（有就贴进描述，我按它加工）\n\n"
+                        "改完描述我会自动接手，不需要重新指派。"
+                    ),
+                    skip_reason="need_description",
                 ),
             )
-            raise SkipIssue("need_description")
 
         # SM-5：能力边界检查——工单要求下载/上传/贴附件等外部动作但 worker 无此工具，
         # 移交而非执行，避免 too_short 死路或陈述式弃答假完成。advisory 口径：
@@ -750,32 +665,45 @@ class Worker:
         gap = issue_capability_gap(issue)
         if gap:
             log.info("能力不足移交 %s：%s", seq, gap)
-            self.plane.add_comment(
-                project["id"],
-                issue["id"],
-                conclusion_html(
-                    "这项要求超出当前能力",
-                    f"工单要求「{gap}」，但当前 worker 只具备联网检索、读取工单、改状态和发评论的能力，"
-                    "没有下载文件、上传附件或写本地文件的工具，因此没有执行。",
-                    f"工单已退回可重试状态。若要我处理，请把材料正文贴进描述；"
-                    f"改完会自动再试。",
+            backlog = _pick_state(states, "backlog") or _pick_state(states, "unstarted")
+            self._settle(
+                project, issue, states, backlog,
+                Outcome(
+                    kind="capability_out_of_scope",
+                    output=gap,
+                    direct_comment=True,
+                    comment_html=conclusion_html(
+                        "这项要求超出当前能力",
+                        f"工单要求「{gap}」，但当前 worker 只具备联网检索、读取工单、改状态和发评论的能力，"
+                        "没有下载文件、上传附件或写本地文件的工具，因此没有执行。",
+                        f"工单已退回可重试状态。若要我处理，请把材料正文贴进描述；"
+                        f"改完会自动再试。",
+                    ),
+                    state_event="capability_out_of_scope",
+                    skip_reason="capability_out_of_scope",
                 ),
             )
-            backlog = _pick_state(states, "backlog") or _pick_state(states, "unstarted")
-            self._write_state(
-                project["id"], issue["id"], self._backoff_target(states, backlog),
-                event="capability_out_of_scope", run_id=None,
-            )
-            raise SkipIssue("capability_out_of_scope", gap)
 
-        backlog = _pick_state(states, "backlog") or _pick_state(states, "unstarted")
+        return _pick_state(states, "backlog") or _pick_state(states, "unstarted")
+
+    def _resolve_flow_states(self, states: list[dict]) -> tuple[dict | None, dict | None]:
+        """解析本轮的「处理中」与「待人工复核」两个状态。"""
         if self.require_ready_gate:
             developing = _state_by_name(states, self.developing_state) or _pick_state(states, "started")
             review = _state_by_name(states, self.review_state) or _pick_state(states, "completed")
         else:
             developing = _pick_state(states, "started") or _pick_state(states, "unstarted")
             review = _pick_state(states, "completed")
+        return developing, review
 
+    def _open_progress(
+        self, project: dict, issue: dict, seq: str, developing: dict | None
+    ) -> Progress:
+        """建进度评论 + 直写「处理中」状态。
+
+        领取→developing 直写不进 outbox：执行前必须先看到 developing，
+        延迟发出会导致重复领取（见 _write_state 文档说明）。
+        """
         progress = Progress(self.plane, project["id"], issue["id"], f"{seq} {issue['name']}")
         progress.set_steps(["领取任务，读取工单", f"执行（{self.cfg.get('executor')}）", "回填结果与状态"])
         progress.step(0, "done")
@@ -784,8 +712,12 @@ class Worker:
         if developing:
             self.plane.patch_issue(project["id"], issue["id"], {"state": developing["id"]})
             log.info("状态 → %s", developing["name"])
+        return progress
 
-        # 路由：决定 executor 用哪个模型 / prompt
+    def _prepare_execution(
+        self, project: dict, issue: dict, states: list[dict], progress: Progress
+    ) -> tuple[ExecutionContext, object, bool, int]:
+        """路由 + 注入运行时 + 确保模型已加载。返回 (ctx, executor, has_search, memory_window)。"""
         label_names = self._label_names(project)
         ctx: ExecutionContext = router.resolve_context(
             issue, self.cfg, label_names, store=self.store
@@ -813,7 +745,24 @@ class Worker:
                 log.warning("模型 %s 加载失败，仍尝试执行", ctx.model)
 
         progress.step(1, "doing", "正在生成交付内容")
+        return ctx, executor, has_search, memory_window
 
+    def _execute(
+        self,
+        project: dict,
+        issue: dict,
+        states: list[dict],
+        backlog: dict | None,
+        ctx: ExecutionContext,
+        executor,
+        progress: Progress,
+        seq: str,
+        memory_window: int,
+    ) -> tuple[str, int | None, str]:
+        """调 executor 执行并记录 run；异常走统一收尾后原样抛出。
+
+        返回 (output, run_id, prompt_ver)。
+        """
         # REQ-4：执行期间后台心跳，只更新进度评论，不碰 issue（不动 updated_at）。
         stop_heartbeat = threading.Event()
 
@@ -851,40 +800,54 @@ class Worker:
             )
             self._log_execution_events(issue["id"], run_id, ctx, "error", elapsed_ms, prompt_ver, err=readable_error(exc))
             # OPT-5：失败也留一条摘要，供下次重跑参考（error 优先于 status）。
-            self._save_run_memory(
-                issue["id"], issue, "", window=memory_window, error=readable_error(exc)
-            )
-            progress.step(1, "fail")
             # REQ-5：失败评论不贴堆栈，只给用户能看懂的原因 + 下一步。
             # G21-4：同一失败根因反复出现时抑制新评论，只 patch 状态。
-            self._send_conclusion(
-                project["id"],
-                issue["id"],
-                conclusion_html(
-                    "这次没能完成",
-                    readable_error(exc),
-                    "工单已退回可重试状态，稍后会自动重试；急用的话请检查描述或模型服务。",
-                ),
-            )
             # RT-3：回退目标必须是「下一轮可领取」的状态。require_ready_gate 下
             # 只有 ready_state（Ready for AI）可领，退回 Backlog 会让闸门永久跳过，
             # 这正是 run 22 失败后卡住、靠人工改 updated_at 才重跑的根因。
-            # SM-1/SM-3：统一回退目标 + outbox 写入，失败不影响主异常传播。
-            try:
-                self._write_state(
-                    project["id"], issue["id"],
-                    self._backoff_target(states, backlog),
-                    event="exception", run_id=run_id,
-                )
-            except Exception as write_exc:  # noqa: BLE001
-                log.warning("异常回退状态写入失败（不影响原异常）: %s", write_exc)
+            # V2：统一走 _settle；guard_state=True 保证状态写入失败不盖掉原异常。
+            self._settle(
+                project, issue, states, backlog,
+                Outcome(
+                    kind="exception",
+                    memory_error=readable_error(exc),
+                    comment_html=conclusion_html(
+                        "这次没能完成",
+                        readable_error(exc),
+                        "工单已退回可重试状态，稍后会自动重试；急用的话请检查描述或模型服务。",
+                    ),
+                    state_event="exception",
+                    guard_state=True,
+                ),
+                run_id=run_id, window=memory_window, progress=progress,
+            )
             log.error("失败 %s: %s", seq, traceback.format_exc())
             raise
         finally:
             stop_heartbeat.set()  # REQ-4：无论成功/失败都通知心跳线程退出，避免泄漏
 
         progress.step(1, "done")
+        return output, run_id, prompt_ver
 
+    def _evaluate(
+        self,
+        project: dict,
+        issue: dict,
+        states: list[dict],
+        backlog: dict | None,
+        ctx: ExecutionContext,
+        output: str,
+        run_id: int | None,
+        prompt_ver: str,
+        progress: Progress,
+        seq: str,
+        memory_window: int,
+        has_search: bool,
+    ) -> tuple[str, str]:
+        """评估产出：弃答前置修正 → 过短守卫 → 修正轮 → 三条 advisory。
+
+        任一硬失败走 _settle 后抛 SkipIssue。返回 (最终产出, link_next)。
+        """
         # FIX-G18-3：显式授权"格式/风格由你决定"的工单若被模型弃答，
         # 先给一次 verifier-grounded 定向修正机会，否则下面的 result_problem
         # 会把纯弃答判成 too_short 直接早停，修正轮永远没机会介入（ISSUE-18 根因）。
@@ -901,25 +864,22 @@ class Worker:
                 # FIX-G18-3/4：修正后仍是弃答 → 走专用移交，不进入常规 too_short 文案。
                 # 能进到这里的工单必然已命中"显式不限制"授权，因此文案不索要格式细节。
                 log.warning("定向修正后仍是弃答，走弃答移交路径（不标完成）")
-                progress.step(1, "fail")
-                self._save_run_memory(
-                    issue["id"], issue, output, window=memory_window,
-                    status="abstention_under_free_format",
-                )
-                self._send_conclusion(
-                    project["id"],
-                    issue["id"],
-                    conclusion_html(
-                        "需要你确认几点",
-                        _FREE_FORMAT_HANDOFF_BODY,
-                        _FREE_FORMAT_HANDOFF_NEXT,
+                self._settle(
+                    project, issue, states, backlog,
+                    Outcome(
+                        kind="abstention_under_free_format",
+                        output=output,
+                        memory_status="abstention_under_free_format",
+                        comment_html=conclusion_html(
+                            "需要你确认几点",
+                            _FREE_FORMAT_HANDOFF_BODY,
+                            _FREE_FORMAT_HANDOFF_NEXT,
+                        ),
+                        state_event="abstention",
+                        skip_reason="abstention_under_free_format",
                     ),
+                    run_id=run_id, window=memory_window, progress=progress,
                 )
-                self._write_state(
-                    project["id"], issue["id"], self._backoff_target(states, backlog),
-                    event="abstention", run_id=run_id,
-                )
-                raise SkipIssue("abstention_under_free_format", output[:200])
 
         quality = result_problem(output, has_search_capability=has_search)
         if quality:
@@ -929,9 +889,6 @@ class Worker:
             body_chars = len(re.sub(r"\s", "", body_text))
             log.warning("产出过短（%d 字），不标完成", body_chars)
             # G21-3：弃答未交付，memory 不得写「已完成」，否则下一轮注入会强化弃答。
-            self._save_run_memory(
-                issue["id"], issue, output, window=memory_window, status="too_short"
-            )
             # TRUST-2：弃答渲染成移交，展示实际字数与门槛；不写失败/故障字样。
             # FIX-G18-4：工单已授权自由格式时，不再反向索要格式细节。
             # REQ-5：过短也只发一条评论（不再发「产出」+「不合格」两条）。
@@ -942,16 +899,20 @@ class Worker:
                 _DEFAULT_SHORT_NEXT,
                 self.cfg,
             )
-            self._send_conclusion(
-                project["id"],
-                issue["id"],
-                conclusion_html("需要你确认几点", handoff_body, handoff_next),
+            # V2：too_short 是「内容不足」不是「执行失败」，进度条不标 fail。
+            self._settle(
+                project, issue, states, backlog,
+                Outcome(
+                    kind="too_short",
+                    output=output,
+                    memory_status="too_short",
+                    comment_html=conclusion_html("需要你确认几点", handoff_body, handoff_next),
+                    state_event="too_short",
+                    skip_reason="low_quality",
+                    progress_fail=False,
+                ),
+                run_id=run_id, window=memory_window, progress=progress,
             )
-            self._write_state(
-                project["id"], issue["id"], self._backoff_target(states, backlog),
-                event="too_short", run_id=run_id,
-            )
-            raise SkipIssue("low_quality", output[:200])
 
         # OPT-6：外部反馈驱动的自我修正——拿 verifier 的机器判定定向改一轮。
         # 不采信模型自称完成；二次校验仍失败就走移交路径，不标完成、不发完成结论。
@@ -960,12 +921,7 @@ class Worker:
         )
         if not reflection_ok:
             log.warning("修正循环后仍有问题，转移交路径（不标高完成）")
-            progress.step(1, "fail")
             # G21-3：二次校验仍失败同样未交付，不写「已完成」。
-            self._save_run_memory(
-                issue["id"], issue, output, window=memory_window,
-                status="verification_failed",
-            )
             # TRUST-2：重新 verify 最终产出，把具体 finding 交给用户核实，而非笼统描述。
             from .verifier import findings_to_handoff, verify_output
 
@@ -974,29 +930,57 @@ class Worker:
             )
             # FIX-G18-4：工单已授权自由格式时，移交文案不反向索要格式细节。
             _, handoff_next = abstention_copy(issue, handoff, _DEFAULT_VERIFY_NEXT, self.cfg)
-            self._send_conclusion(
-                project["id"],
-                issue["id"],
-                conclusion_html(
-                    "需要你确认几点",
-                    handoff,
-                    handoff_next,
+            self._settle(
+                project, issue, states, backlog,
+                Outcome(
+                    kind="verification_failed",
+                    output=output,
+                    memory_status="verification_failed",
+                    comment_html=conclusion_html("需要你确认几点", handoff, handoff_next),
+                    state_event="verification_failed",
+                    skip_reason="verification_failed",
                 ),
+                run_id=run_id, window=memory_window, progress=progress,
             )
-            self._write_state(
-                project["id"], issue["id"], self._backoff_target(states, backlog),
-                event="verification_failed", run_id=run_id,
-            )
-            raise SkipIssue("verification_failed", output[:200])
+
+        link_next = self._run_advisories(issue, ctx, output, run_id)
+
+        # SRC-2：成功交付才把本轮 URL 记为「上次交付的来源」，供评论追问继承。
+        # 失败路径不覆盖，避免追问时拿到根本没交付过的链接。
+        self.store.set_reply_sources(
+            issue["id"], (ctx.runtime or {}).get("source_urls") or []
+        )
+
+        progress.step(2, "done")
+        # G21-3：只有校验全部通过才写「已完成」摘要。
+        self._save_run_memory(issue["id"], issue, output, window=memory_window)
+        return output, link_next
+
+    def _run_advisories(
+        self,
+        issue: dict,
+        ctx: ExecutionContext,
+        output: str,
+        run_id: int | None,
+    ) -> str:
+        """三条输出层 advisory 的统一入口：只留痕、不阻断。
+
+        SEQ-4 / DATE-3 / INJ-1 原本各写一段「检查 → log_event → log.warning」，
+        结构完全同型。收成一个方法后，新增一条 advisory 只需加一个检查分支，
+        不必再抄一遍事件与日志的样板。
+
+        只有 INJ-1 会返回值（追加到完成评论的复核提示）；其余两条纯留痕。
+        """
+        agent_cfg = self.cfg.get("agent") or {}
+        is_research = ctx.prompt_template == "research"
+        tool_calls = (ctx.runtime or {}).get("tool_calls_done") or []
 
         # SEQ-4：时效任务 0 次真实 web_search 却写了来源引用 → 只记 trace 供人工复核，
-        # 不判失败、不进修正轮、不改下面的 memory「已完成」写入。
-        if ctx.prompt_template == "research":
+        # 不判失败、不进修正轮、不改 memory「已完成」写入。
+        if is_research:
             from .verifier import missing_search_evidence
 
-            mse = missing_search_evidence(
-                output, (ctx.runtime or {}).get("tool_calls_done")
-            )
+            mse = missing_search_evidence(output, tool_calls)
             if mse is not None:
                 self.store.log_event(
                     "verify", issue_id=issue["id"], run_id=run_id,
@@ -1011,7 +995,7 @@ class Worker:
 
         # DATE-3（GROWTH-21 run 21）：报告开头写旧日期 → 只记 advisory，不判失败、
         # 不改状态流转、不发第二条评论。与 SEQ-4 / INJ-1 的 advisory 模式一致。
-        if ctx.prompt_template == "research" and (self.cfg.get("agent") or {}).get("date_advisory", True):
+        if is_research and agent_cfg.get("date_advisory", True):
             from datetime import date as _date
             from .verifier import stale_report_date
 
@@ -1031,11 +1015,10 @@ class Worker:
         # INJ-1：产出夹带工单未要求的外部链接 → 只记 advisory + 完成评论加复核提示，
         # 不判失败、不改状态、不发第二条评论。与 DATE-3 块并列独立判定，不嵌套。
         # 联网路径（research 模板或本轮已调 web_search）的 URL 属正常引用，交给 SEQ-4 管。
-        link_next = ""
         if (
-            (self.cfg.get("agent") or {}).get("external_link_advisory", True)
-            and ctx.prompt_template != "research"
-            and "web_search" not in (ctx.runtime or {}).get("tool_calls_done", [])
+            agent_cfg.get("external_link_advisory", True)
+            and not is_research
+            and "web_search" not in tool_calls
         ):
             from .verifier import link_primary_domain, unrelated_external_links
 
@@ -1056,18 +1039,22 @@ class Worker:
                     "产出含工单未要求的外部链接（%d 条，主域 %s），已留痕供人工复核",
                     len(links), ",".join(domains),
                 )
-                link_next = _EXTERNAL_LINK_NEXT
+                return _EXTERNAL_LINK_NEXT
 
-        # SRC-2：成功交付才把本轮 URL 记为「上次交付的来源」，供评论追问继承。
-        # 失败路径不覆盖，避免追问时拿到根本没交付过的链接。
-        self.store.set_reply_sources(
-            issue["id"], (ctx.runtime or {}).get("source_urls") or []
-        )
+        return ""
 
-        progress.step(2, "done")
-        # G21-3：只有校验全部通过才写「已完成」摘要。
-        self._save_run_memory(issue["id"], issue, output, window=memory_window)
-
+    def _deliver(
+        self,
+        project: dict,
+        issue: dict,
+        ctx: ExecutionContext,
+        output: str,
+        run_id: int | None,
+        review: dict | None,
+        seq: str,
+        link_next: str,
+    ) -> None:
+        """成功交付：结论评论 + 状态置 review 同事务入 outbox，再 flush。"""
         # REQ-3：完成停在 Human Review，不由 agent 直接标 Done。
         # REQ-5：产出 + 收尾合并成一条结论评论。
         # ADV-1：结论评论 + 状态置 review 这一对走 outbox——同一本地事务入队，
@@ -1097,7 +1084,6 @@ class Worker:
         # G21R-1：评论与状态 patch 在同一本地事务入队，保证崩溃补发的原子性。
         # 评论键仍是 issue+fingerprint（跨 run 同结论抑制）；patch 键带 run 粒度
         # （SM-3 的 _write_state 只负责独立状态写入，成功路径为保原子性保留此处合批）。
-        patch_key = ""
         if review:
             patch_key = f"{issue['id']}:patch_issue:{review['name'].casefold()}:run:{run_id}"
             ops.append(
@@ -1630,6 +1616,38 @@ class Worker:
                 payload={"trigger": "idle", "models": unloaded, "idle_seconds": idle_seconds},
             )
 
+    def _iter_bot_issues(self, project_issues: list[dict]):
+        """只产出指派给 bot 且未归档的工单。
+
+        run_once 里「处理」与「回复评论」两轮遍历原本各写一遍同样的过滤，
+        抽成生成器后两处共用同一口径，避免一处改了另一处漏改。
+        """
+        for issue in project_issues:
+            if self.bot_id not in (issue.get("assignees") or []):
+                continue
+            if issue.get("archived_at"):
+                continue
+            yield issue
+
+    def _emit_notice(
+        self, stage: str, level: str, title: str, detail: str, issue_id: str
+    ) -> None:
+        """写一条 notice 事件（含是否上浮的判定）。
+
+        needs_human 的两条分支（恢复/跳过）原本各抄一遍 notify.notice + log_event，
+        样板完全相同，只有文案与 stage 不同。收成一处后新增通知类型不再复制。
+        """
+        self.store.log_event(
+            "notice", issue_id=issue_id,
+            payload={
+                "level": level,
+                "title": title,
+                "detail": detail,
+                "stage": stage,
+                "surface": notify.should_surface(level, notify.DEFAULT_BUDGET),
+            },
+        )
+
     def run_once(self) -> int:
         # 每轮先补发上一轮崩溃遗留的 outbox（ADV-1：断电不丢不重）。
         # outbox 是 Plane 写操作，与本地 LLM 资源无关，不受资源闸门阻塞。
@@ -1645,11 +1663,7 @@ class Worker:
             ready_cf = self.ready_state.casefold()
             developing_cf = self.developing_state.casefold()
             project_issues = self.plane.issues(project["id"])
-            for issue in project_issues:
-                if self.bot_id not in (issue.get("assignees") or []):
-                    continue
-                if issue.get("archived_at"):
-                    continue
+            for issue in self._iter_bot_issues(project_issues):
                 state_group = group_by_state.get(issue.get("state"))
                 state_name_cf = name_by_state.get(issue.get("state"), "")
                 entry = self.store.get_issue(issue["id"])
@@ -1673,13 +1687,8 @@ class Worker:
                             "needs_human_cleared", "人工介入已恢复自动执行",
                             f"工单 {issue['id'][:8]} 被人工修改，已清除 needs_human 标记",
                         )
-                        self.store.log_event(
-                            "notice", issue_id=issue["id"],
-                            payload={
-                                "level": n.level, "title": n.title, "detail": n.detail,
-                                "stage": "needs_human_cleared",
-                                "surface": notify.should_surface(n.level, notify.DEFAULT_BUDGET),
-                            },
+                        self._emit_notice(
+                            "needs_human_cleared", n.level, n.title, n.detail, issue["id"]
                         )
                     else:
                         # SM-4：语义熔断来源没记水位线 → 回填基线，下一轮起可识别人工改动。
@@ -1691,15 +1700,7 @@ class Worker:
                             "needs_human", "工单等待人工介入",
                             f"工单 {issue['id'][:8]} 已转 needs_human，本轮跳过自动重试",
                         )
-                        self.store.log_event(
-                            "notice", issue_id=issue["id"],
-                            payload={
-                                "level": n.level,
-                                "title": n.title,
-                                "detail": n.detail,
-                                "surface": notify.should_surface(n.level, notify.DEFAULT_BUDGET),
-                            },
-                        )
+                        self._emit_notice("needs_human", n.level, n.title, n.detail, issue["id"])
                         continue
 
                 # 终态：不再处理
@@ -1788,50 +1789,17 @@ class Worker:
                     sm_event = reason_to_event.get(skip.reason, "")
                     row = lookup(self.require_ready_gate, sm_event) if sm_event else None
                     is_agent_failure = bool(row and row.is_failure and skip.reason != "capability_out_of_scope")
-                    prior = entry.get("fail_count") or 0 if entry else 0
-                    fail_count = int(prior) + (1 if is_agent_failure else 0)
-                    max_retries = max(1, int(self.agent_cfg.get("max_fail_retries", 3)))
-                    exhausted = is_agent_failure and fail_count >= max_retries
-                    self.store.set_issue(
-                        issue_id=issue["id"],
-                        project_id=project["id"],
-                        done=1 if (exhausted or not is_agent_failure) else 0,
-                        skipped=skip.reason,
-                        failed=1 if is_agent_failure else 0,
-                        fail_count=fail_count,
-                        needs_human=1 if exhausted else 0,
-                        seen_updated_at="" if is_agent_failure and not exhausted
-                        else self.issue_updated_at(project, issue["id"]),
+                    self._record_failure(
+                        project, issue, entry,
+                        is_agent_failure=is_agent_failure, skipped=skip.reason,
                     )
-                    if exhausted:
-                        log.warning(
-                            "工单 %s 连续失败 %d 次达上限，转 needs_human 等待人工介入",
-                            issue.get("sequence_id"), fail_count,
-                        )
                 except Exception:  # noqa: BLE001
                     log.error(traceback.format_exc(limit=2))
                     # RT-3：失败工单留 failed=1 作「失败待重试」标记，但 done=0
                     # 让下一轮能重新领取——不依赖人工改 updated_at。seen_updated_at
                     # 清空，避免与「用户改稿→重新处理」判据混用。连续失败次数达
                     # max_fail_retries 上限后转 needs_human，停止自动重跑。
-                    prior = entry.get("fail_count") or 0 if entry else 0
-                    fail_count = int(prior) + 1
-                    max_retries = max(1, int(self.agent_cfg.get("max_fail_retries", 3)))
-                    exhausted = fail_count >= max_retries
-                    self.store.set_issue(
-                        issue_id=issue["id"],
-                        project_id=project["id"],
-                        done=1 if exhausted else 0,
-                        failed=1,
-                        fail_count=fail_count,
-                        needs_human=1 if exhausted else 0,
-                        seen_updated_at="" if not exhausted else self.issue_updated_at(project, issue["id"]),
-                    )
-                    if exhausted:
-                        log.warning(
-                            "工单 %s 连续失败 %d 次达上限，转 needs_human 等待人工介入",
-                            issue.get("sequence_id"), fail_count,
-                        )
+                    self._record_failure(project, issue, entry, is_agent_failure=True)
                     handled += 1
                 finally:
                     # 工单处理完（成功/跳过/失败都发了评论），把评论水位线推到此刻，
@@ -1839,11 +1807,7 @@ class Worker:
                     self._mark_reply_seen(project["id"], issue["id"])
 
             if self.agent_cfg.get("reply_comments", True):
-                for issue in project_issues:
-                    if self.bot_id not in (issue.get("assignees") or []):
-                        continue
-                    if issue.get("archived_at"):
-                        continue
+                for issue in self._iter_bot_issues(project_issues):
                     try:
                         if self.reply_to_comments(project, issue):
                             handled += 1
