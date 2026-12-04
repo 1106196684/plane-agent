@@ -24,6 +24,9 @@ class ExecutionContext:
     prompt_template: Optional[str] = None  # prompts/*.md 的路径（相对 prompts 目录）
     enable_thinking: bool = False
     enable_tools: bool = False              # 是否允许 agentic 工具调用（如联网搜索）
+    # SRC-3：工具白名单；None = 全部工具，["web_search"] = 回复路径只读搜索。
+    # 在 registry 的 defs/validate/dispatch 三处同时生效，防止模型绕过定义直调副作用工具。
+    tool_allowlist: Optional[list[str]] = None
     runtime: Optional[dict] = None          # ADV-3 工具运行时：plane/issue/project/states，由 worker 注入
     # NET-1：路由级 provider 端点；None = 用全局 llm.base_url / llm.api_key。
     # provider 为显式字符串（如 "deepseek"）时 providers.chat 按其协议翻译思考开关，

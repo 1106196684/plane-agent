@@ -66,6 +66,43 @@ class TestVerifierRules(unittest.TestCase):
         out = "第一条建议及其理由说明。第二条建议及其理由说明。第三条建议及其理由说明。"
         self.assertEqual(verify_output(issue, out), [])
 
+    # SRC-1：搜到 URL 却没写进正文 = 硬失败；与 SEQ-4 advisory 方向相反、不混码。
+    def test_missing_source_link_when_search_urls_absent(self):
+        issue = issue_with("联网查证 X 并把原文链接贴到评论。")
+        out = "第一条结论说明流程与依据。第二条结论说明风险与边界。第三条结论说明建议。"
+        codes = [f.code for f in verify_output(
+            issue, out,
+            source_urls=["https://a.com/x", "http://www.b.org/y"],
+            tool_calls_done=["web_search"],
+        )]
+        self.assertIn("missing_source_link", codes)
+
+    def test_source_link_present_no_finding(self):
+        issue = issue_with("联网查证 X 并把原文链接贴到评论。")
+        out = (
+            "第一条结论说明流程与依据，见 https://a.com/x。\n"
+            "第二条结论说明风险与边界。\n"
+            "第三条结论说明建议。"
+        )
+        codes = [f.code for f in verify_output(
+            issue, out,
+            source_urls=["https://a.com/x"],
+            tool_calls_done=["web_search"],
+        )]
+        self.assertNotIn("missing_source_link", codes)
+
+    def test_no_search_tool_does_not_emit_missing_source_link(self):
+        issue = issue_with("整理三条要点，附来源链接。")
+        out = (
+            "第一条要点参考 https://a.com/x，内容完整。\n"
+            "第二条要点参考 https://b.org/y，内容完整。\n"
+            "第三条要点参考 https://c.com/z，内容完整。"
+        )
+        codes = [f.code for f in verify_output(
+            issue, out, source_urls=["https://a.com/x"], tool_calls_done=[]
+        )]
+        self.assertNotIn("missing_source_link", codes)
+
     def test_finding_rejects_unknown_code(self):
         with self.assertRaises(ValueError):
             Finding("random_code", "x", "y")

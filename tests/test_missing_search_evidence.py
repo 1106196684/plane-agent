@@ -34,6 +34,17 @@ class TestMissingSearchEvidence(unittest.TestCase):
         self.assertNotIn("missing_search_evidence", codes)
         self.assertIn("missing_search_evidence", ALLOWED_CODES)
 
+    def test_src1_coexists_without_mixing_codes(self):
+        """SRC-1 新码与 SEQ-4 advisory 并存：没搜就不判 missing_source_link。"""
+        self.assertIn("missing_source_link", ALLOWED_CODES)
+        out = "来源：[web_search(x)] " * 30
+        codes = {f.code for f in verify_output(
+            {"description_stripped": "查资料"}, out,
+            source_urls=["https://a.com/x"], tool_calls_done=[],
+        )}
+        self.assertNotIn("missing_source_link", codes)
+        self.assertIsNotNone(missing_search_evidence(out, []))
+
 
 if __name__ == "__main__":
     unittest.main()

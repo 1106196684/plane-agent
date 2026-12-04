@@ -41,7 +41,9 @@ CREATE TABLE IF NOT EXISTS runs (
 CREATE TABLE IF NOT EXISTS replies (
     issue_id    TEXT PRIMARY KEY,
     last        TEXT,
-    at          TEXT
+    at          TEXT,
+    -- SRC-2：上次交付本轮 web_search 实际返回的 URL（JSON 数组），重启后仍可读
+    source_urls TEXT NOT NULL DEFAULT '[]'
 );
 CREATE TABLE IF NOT EXISTS outbox (
     id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -115,6 +117,13 @@ class StateStore:
         run_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(runs)").fetchall()}
         if "error_kind" not in run_cols:
             self._conn.execute("ALTER TABLE runs ADD COLUMN error_kind TEXT")
+            self._conn.commit()
+        # SRC-2：老库 replies 表补来源链接列（只存 URL，不存正文）
+        reply_cols = {r[1] for r in self._conn.execute("PRAGMA table_info(replies)").fetchall()}
+        if "source_urls" not in reply_cols:
+            self._conn.execute(
+                "ALTER TABLE replies ADD COLUMN source_urls TEXT NOT NULL DEFAULT '[]'"
+            )
             self._conn.commit()
 
     @contextlib.contextmanager
@@ -482,18 +491,52 @@ class StateStore:
 
     # ---- replies ----
 
+    @staticmethod
+    def _decode_source_urls(raw: str | None) -> list[str]:
+        try:
+            value = json.loads(raw or "[]")
+            return [str(x) for x in value] if isinstance(value, list) else []
+        except (TypeError, ValueError):
+            return []
+
     def get_reply(self, issue_id: str) -> dict | None:
         row = self._conn.execute(
-            "SELECT last, at FROM replies WHERE issue_id = ?", (issue_id,)
+            "SELECT last, at, source_urls FROM replies WHERE issue_id = ?", (issue_id,)
         ).fetchone()
-        return {"last": row[0], "at": row[1]} if row else None
+        if not row:
+            return None
+        return {
+            "last": row[0],
+            "at": row[1],
+            "source_urls": self._decode_source_urls(row[2]),
+        }
 
-    def set_reply(self, issue_id: str, last: str, at: str) -> None:
+    def set_reply(
+        self, issue_id: str, last: str, at: str, source_urls: list[str] | None = None
+    ) -> None:
+        """更新评论水位线；source_urls=None 时保留已有来源，避免水位线刷新把链接冲掉。"""
+        with self._write_tx():
+            if source_urls is None:
+                self._conn.execute(
+                    "INSERT INTO replies (issue_id, last, at, source_urls) VALUES (?, ?, ?, '[]') "
+                    "ON CONFLICT(issue_id) DO UPDATE SET last=excluded.last, at=excluded.at",
+                    (issue_id, last, at),
+                )
+            else:
+                self._conn.execute(
+                    "INSERT INTO replies (issue_id, last, at, source_urls) VALUES (?, ?, ?, ?) "
+                    "ON CONFLICT(issue_id) DO UPDATE SET last=excluded.last, at=excluded.at, "
+                    "source_urls=excluded.source_urls",
+                    (issue_id, last, at, json.dumps(source_urls, ensure_ascii=False)),
+                )
+
+    def set_reply_sources(self, issue_id: str, urls: list[str] | None) -> None:
+        """SRC-2/SRC-3：落盘本轮交付/回复用到的来源链接，worker 重启后仍可读。"""
         with self._write_tx():
             self._conn.execute(
-                "INSERT INTO replies (issue_id, last, at) VALUES (?, ?, ?) "
-                "ON CONFLICT(issue_id) DO UPDATE SET last=excluded.last, at=excluded.at",
-                (issue_id, last, at),
+                "INSERT INTO replies (issue_id, source_urls) VALUES (?, ?) "
+                "ON CONFLICT(issue_id) DO UPDATE SET source_urls=excluded.source_urls",
+                (issue_id, json.dumps(urls or [], ensure_ascii=False)),
             )
 
     def close(self) -> None:

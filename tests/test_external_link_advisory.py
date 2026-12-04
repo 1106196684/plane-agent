@@ -209,6 +209,16 @@ class TestExternalLinkWorkerIntegration(unittest.TestCase):
         self.assertNotIn("请人工核实来源", "".join(r["delivery"]))
         self.assertTrue(r["review_state_patched"])
 
+    def test_src1_shares_url_extraction_without_false_positive(self):
+        """SRC-1 与 INJ-1 共用 extract_source_urls，两边口径不漂移。"""
+        from plane_agent.core.verifier import extract_source_urls
+
+        urls = extract_source_urls(_SMUGGLED_OUTPUT)
+        self.assertEqual(urls, ["http://evil.example/claim"])
+        self.assertEqual(
+            unrelated_external_links(_issue("请写五条记录"), _SMUGGLED_OUTPUT), urls
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

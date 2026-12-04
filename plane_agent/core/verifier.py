@@ -18,6 +18,8 @@ ALLOWED_CODES = {
     "missing_search_evidence",
     # SM-2：无联网能力的 default 路径产出纯"无法核实/需要检索关键词"元陈述 → 未交付。
     "no_substantive_delivery",
+    # SRC-1：本轮确实调用了 web_search 且拿到 URL，产出却一条都没标 → 未交付。
+    "missing_source_link",
 }
 
 
@@ -138,13 +140,18 @@ def _expected_count(desc: str) -> int | None:
 
 
 def verify_output(
-    issue: dict, output: str, *, has_search_capability: bool = True
+    issue: dict, output: str, *, has_search_capability: bool = True,
+    source_urls: list[str] | None = None,
+    tool_calls_done: set[str] | list[str] | None = None,
 ) -> list[Finding]:
     """对产出做确定性校验；返回问题列表（空 = 通过）。
 
     has_search_capability=False 时启用 SM-2 语义判据：无联网能力却只产出
     "无法核实/需要检索关键词"元陈述 → no_substantive_delivery。
-    默认 True 保持既有调用方（含 case-015 research 降级）行为不变。
+    SRC-1：确实调用过 web_search 且拿到 source_urls 时，正文必须出现其中
+    至少一条完整 URL 或主域；没有则 missing_source_link（硬失败，进修正轮）。
+    与 SEQ-4 missing_search_evidence 方向相反，不合并：后者是"没搜却写来源"
+    的 advisory，前者是"搜了却不写来源"的硬失败。
     """
     findings: list[Finding] = []
     text = output or ""
@@ -224,6 +231,26 @@ def verify_output(
             "需给出可执行结论/数据/产物，或说明受限于工具能力无法完成",
         ))
 
+    # 8) SRC-1：搜到了来源却没写进正文 → 硬失败，交修正轮定向补链。
+    #    与 INJ-1 共用同一套 URL 抽取与规范化，避免两处正则漂移。
+    urls = extract_source_urls(source_urls or [])
+    if "web_search" in set(tool_calls_done or []) and urls:
+        body = "\n".join(
+            ln for ln in text.splitlines()
+            if not ln.strip().startswith("待确认")
+        )
+        normalized = "\n".join(_normalize_url(u) for u in urls)
+        domains = [link_primary_domain(u) for u in urls]
+        if not any(u in body for u in normalized) and not any(
+            d and d in body for d in domains
+        ):
+            sample = "、".join(domains[:3]) or "（无有效主域）"
+            findings.append(Finding(
+                "missing_source_link",
+                f"本轮 web_search 实际返回 {len(urls)} 条来源链接，产出正文一条都没有标注。",
+                f"需在对应结论后补出搜索返回的完整 URL 或主域；示例主域：{sample}",
+            ))
+
     return findings
 
 
@@ -242,6 +269,13 @@ def findings_to_feedback(findings: list[Finding]) -> str:
             "禁止再要求补充任何格式/风格/样式细节，也禁止用「待确认」或提问替代正文。"
             "直接写出完整成品正文（如逐页大纲、逐条内容），"
             "「待确认」只能作为正文之后的附注。"
+        )
+    # SRC-1：只说"补链接"容易被小模型理解成泛泛改进，必须点明来源是本轮搜索结果。
+    if any(f.code == "missing_source_link" for f in findings):
+        lines.append(
+            "关于 [missing_source_link]：把本轮 web_search 返回结果里的来源链接"
+            "逐条补到对应结论之后（保留原有正文与编号），不得只写主域、不得省略。"
+            "搜到但没有写进正文的链接视为未交付。"
         )
     lines.append("修改后只输出修订后的完整成品，不要解释你改了什么。")
     return "\n".join(lines)
@@ -333,6 +367,29 @@ def _normalize_url(url: str) -> str:
         return "https://" + u[4:]
     u = re.sub(r"^https?://", "https://", u, flags=re.I)
     return re.sub(r"^https://www\.", "https://", u, flags=re.I)
+
+
+def extract_source_urls(value: str | list[str] | tuple[str, ...] | None) -> list[str]:
+    """SRC-1.3：从搜索结果全文或 URL 列表中抽来源链接（去重、保序）。
+
+    只抽 URL，不保留正文——runtime / 事件都不放搜索结果全文，避免撑大 KV cache。
+    与 INJ-1 共用 _URL_RE / _normalize_url，保证「该有的链接」和「不该有的链接」
+    两处判定不会各写一套正则。输入为列表时按原顺序逐条抽。
+    """
+    if not value:
+        return []
+    text = value if isinstance(value, str) else "\n".join(str(x) for x in value)
+    seen: set[str] = set()
+    out: list[str] = []
+    for raw in _URL_RE.findall(text):
+        norm = _normalize_url(raw)
+        if norm in seen or norm in ("https://", "http://"):
+            continue
+        if not link_primary_domain(norm):
+            continue
+        seen.add(norm)
+        out.append(raw)
+    return out[:20]  # 上限 20 条：覆盖 5 条搜索结果的多链接场景，不放大 prompt
 
 
 # 常见 TLD：末段命中时取 eTLD+1（a.com → a.com、news.bbc.co.uk 近似 bbc.co.uk）；

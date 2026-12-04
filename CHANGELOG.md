@@ -1,5 +1,17 @@
 # 变更说明
 
+## v0.7.10-alpha · 2026-12-04 · 来源链接收口（SRC-1~4）
+
+基线 HEAD `dcd72bd`（SM 状态机收口批）。根治「搜索有 URL → 生成丢弃 → verifier 不查 → 追问路径无证据」的四段断裂，不重做 SM/RT/INJ，不新增 LLM self-judge，不碰附件下载能力链。
+
+- **SRC-1.3 来源地基**：`verifier.py` 新增 `extract_source_urls()`，与 INJ-1 共用 `_URL_RE` / `_normalize_url`，去重保序、只留 URL 不留正文。`llm.py` 在 `web_search` 结果回填处从完整 result 抽 URL 写入 `runtime["source_urls"]`（与 `tool_calls_done` 同对象），SRC-1/2/3/4 共用这一份，事件日志不读截断后的 URL。
+- **SRC-1 校验侧硬失败**：`ALLOWED_CODES` 增 `missing_source_link`；`verify_output()` 增 `source_urls` / `tool_calls_done`，确实调用过 `web_search` 且拿到 URL、正文却一条未标（剔「待确认」行、规范化 URL 或主域比对）即出 finding，进 `_reflection_loop` 修正轮，二次仍缺走移交、不标完成。`findings_to_feedback()` 给定向补链指令。与 SEQ-4 `missing_search_evidence` advisory 方向相反、不合并。`worker.py` 四处校验调用统一走 `_verify_kwargs(ctx, has_search)`，避免漏传。
+- **SRC-4 生成侧锚定**：`llm.py::_chat_with_tools.ask()` 在 `providers.chat()` 前把本轮 URL 放到 messages 末尾的 user 锚定消息（URL 列表仍按 TRUST-1 包裹为不可信数据）；`_source_anchor_done` + 索引保证幂等，后续轮次有新 URL 就就地更新同一条，不追加第二条。覆盖正常轮次、收敛与轮次上限路径，不动 system 前缀、不增加 LLM 调用次数。
+- **SRC-2 回复继承来源**：`replies` 表新增 `source_urls` 列（老库自动迁移）；`StateStore.set_reply_sources()` / `get_reply()` 支持落盘与回读，`set_reply()` 刷新水位线时保留来源，worker 重启后仍可读。worker 仅在成功交付后写来源；`last_delivery` 追加「上次交付的来源链接」段。`REPLY_SYSTEM` 第 5 条改为区分「缺事实材料→请提供」与「有搜索证据漏标→直接补链」，并禁止自述没有联网能力。
+- **SRC-3 回复路径只读工具**：`ExecutionContext.tool_allowlist` + `registry.tool_defs/validate/dispatch` 三处同时生效；`reply_to_comments()` 改用主执行器 `_chat_with_tools()`（不再裸调 `providers.chat()`），只开放 `web_search`，`set_state` / `add_comment` 在定义与分发双层被拦，回复本身仍由 worker 直发。runtime 注入历史 `source_urls`，现场新搜到的 URL 合并后落盘。
+
+**验证**：`check_all` 六步全绿（78 文件 AST / 386 单测 / 20/20 评测 / prompt 9 项 / diff 无输出 / 80 文件凭据零命中）；`pytest` 全绿（386 passed, 57 subtests passed）。新增 `tests/test_source_links.py` 9 项（地基 2 / 锚定 3 / 回复 2 / 端到端 2），`test_verifier.py` 3 项，`test_missing_search_evidence.py` 与 `test_external_link_advisory.py` 各 1 项回归。端到端用 run 27 等价 fixture 覆盖：首轮即含 URL 且不触发修正轮；漏标时进一次修正轮后通过，verify 事件含 `missing_source_link`。**边界**：未跑真机 Plane/LM Studio 全链路；模型是否真按锚定消息补链属概率行为，代码层通过 ≠ 真机必然首轮含链。
+
 ## v0.7.9-alpha · 2026-12-03 · 状态机收口（SM-1~6）
 
 基线 HEAD `eaed342`（RT 批已提交）。根治性重构：用单一真值表替代散落补丁，不换模型、不调预算、不动 G21R/DATE/INJ/RT 已落地逻辑。

@@ -44,10 +44,12 @@ REPLY_SYSTEM = (
     "2. 只有当缺少关键信息（具体数字、日期、名单）时才提问，且最多问一个问题。\n"
     "3. 对方在追问细节就补充细化；在纠正你就先接受，再给修正后的内容。\n"
     "4. 简体中文、口语化、Markdown；一般 250 字以内。\n"
-    "5. 做不到的事（查某个真人的信息、读写文件、执行命令）直接说做不到，"
-    "并给一条可执行的替代方案，比如请对方把材料贴进评论。\n"
-    "6. 不要输出「作为AI」这类自我介绍，不要输出思考过程。\n"
-    "7. 严禁任何形式的收尾确认——不写「请确认」「确认无误」「如果还有问题」「如需修改」等句子。"
+    "5. 区分两类再答：① 确实需要真人信息或私有材料（具体数字、名单、内部文件）→ "
+    "只问一个最关键问题或请对方提供；② 本轮/上次搜索已有来源链接但交付漏标 → "
+    "直接把链接补在对应结论后，禁止说做不到，禁止让用户贴材料。\n"
+    "6. 禁止自述「我没有联网能力」；research 与评论回复路径可用 web_search 现场查证。\n"
+    "7. 不要输出「作为AI」这类自我介绍，不要输出思考过程。\n"
+    "8. 严禁任何形式的收尾确认——不写「请确认」「确认无误」「如果还有问题」「如需修改」等句子。"
     "答完即止，最后一句就是实质内容。"
 )
 
@@ -617,6 +619,20 @@ class Worker:
         self.plane.add_comment(project_id, issue_id, conclusion_marker(fp) + html)
         return True
 
+    @staticmethod
+    def _verify_kwargs(ctx, has_search: bool) -> dict:
+        """四处校验调用统一取 runtime 证据，避免漏传/各写一份。
+
+        src_urls 与 tool_calls_done 都由 llm.py 在一次执行里填充；
+        纯函数 verify_output 不反查 ctx，保证可测、可复用。
+        """
+        rt = ctx.runtime or {}
+        return {
+            "has_search_capability": has_search,
+            "source_urls": rt.get("source_urls"),
+            "tool_calls_done": rt.get("tool_calls_done"),
+        }
+
     def _reflection_loop(
         self, issue: dict, output: str, ctx, run_id: int | None, prompt_ver: str,
         *, has_search: bool = True,
@@ -634,7 +650,7 @@ class Worker:
         if rounds == 0:
             return output, True  # 设 0 完全退回旧行为
 
-        findings = verify_output(issue, output, has_search_capability=has_search)
+        findings = verify_output(issue, output, **self._verify_kwargs(ctx, has_search))
         def log_verify(findings_list, stage: str, abstained: bool = False) -> None:
             # Finding 对象与本模块的异常路径字符串都能记：只取 code 字段。
             codes = [getattr(f, "code", f) for f in findings_list]
@@ -697,7 +713,7 @@ class Worker:
             log_verify(["reflection_empty"], "reflection_empty", abstained=True)
             return output, False
 
-        findings2 = verify_output(issue, revised, has_search_capability=has_search)
+        findings2 = verify_output(issue, revised, **self._verify_kwargs(ctx, has_search))
         log_verify(findings2, "after_reflection", abstained=bool(findings2))
         if findings2:
             return revised, False  # 二次仍失败 → 交回人类，不采信自称完成
@@ -875,7 +891,7 @@ class Worker:
         # 其他 finding 不在此提前处理；修正成功后仍会重新执行 result_problem 守卫。
         from .verifier import verify_output as _verify_output
 
-        pre_findings = _verify_output(issue, output, has_search_capability=has_search)
+        pre_findings = _verify_output(issue, output, **self._verify_kwargs(ctx, has_search))
         if any(f.code == "forbidden_clarification" for f in pre_findings):
             log.info("检测到显式授权下的弃答，先做一次定向修正：%s", seq)
             output, reflection_ok = self._reflection_loop(
@@ -953,7 +969,9 @@ class Worker:
             # TRUST-2：重新 verify 最终产出，把具体 finding 交给用户核实，而非笼统描述。
             from .verifier import findings_to_handoff, verify_output
 
-            handoff = findings_to_handoff(verify_output(issue, output, has_search_capability=has_search))
+            handoff = findings_to_handoff(
+                verify_output(issue, output, **self._verify_kwargs(ctx, has_search))
+            )
             # FIX-G18-4：工单已授权自由格式时，移交文案不反向索要格式细节。
             _, handoff_next = abstention_copy(issue, handoff, _DEFAULT_VERIFY_NEXT, self.cfg)
             self._send_conclusion(
@@ -1039,6 +1057,12 @@ class Worker:
                     len(links), ",".join(domains),
                 )
                 link_next = _EXTERNAL_LINK_NEXT
+
+        # SRC-2：成功交付才把本轮 URL 记为「上次交付的来源」，供评论追问继承。
+        # 失败路径不覆盖，避免追问时拿到根本没交付过的链接。
+        self.store.set_reply_sources(
+            issue["id"], (ctx.runtime or {}).get("source_urls") or []
+        )
 
         progress.step(2, "done")
         # G21-3：只有校验全部通过才写「已完成」摘要。
@@ -1309,7 +1333,9 @@ class Worker:
         # 水位线是主判据：Plane v1 把 API token 发的评论 actor 记成 admin 而非 bot，
         # 故不能用 actor 区分自己/同事。_mark_reply_seen 在工单处理完时记录评论水位线，
         # 这里只回复水位线之后真正新增、且非系统通知的评论。
-        marker = (self.store.get_reply(issue["id"]) or {}).get("last") or ""
+        reply_row = self.store.get_reply(issue["id"]) or {}
+        marker = reply_row.get("last") or ""
+        history_urls = list(reply_row.get("source_urls") or [])
         new_human = [
             c
             for c in comments
@@ -1334,43 +1360,70 @@ class Worker:
         ]
         deliveries.sort(key=lambda x: x[0])
         last_delivery = deliveries[-1][1][:1800] if deliveries else "（还没有交付过实质内容）"
+        # SRC-2：追问「链接呢」时，把上次交付实际用到的 URL 一起放进上下文。
+        # 只放 URL 列表，不放搜索结果正文；与 SRC-4 的生成侧锚定共用同一份数据。
+        if history_urls:
+            last_delivery += (
+                "\n\n【上次交付的来源链接（本轮搜索返回，可直接补出）】\n"
+                + "\n".join(f"- {u}" for u in history_urls)
+            )
 
         new_sorted = sorted(
             new_human, key=lambda c: max(c.get("created_at") or "", c.get("edited_at") or "")
         )
         said = "\n".join(f"- {comment_plain(c)[:800]}" for c in new_sorted)
 
-        from ..models import providers
+        from ..core import guard as input_guard
+        from ..executors import get_executor
+        from .verifier import extract_source_urls
 
+        marker_key = input_guard.new_marker_key()
         llm_cfg = self.cfg.get("llm", {})
         model = llm_cfg.get("default_model", "")
+        system = REPLY_SYSTEM + input_guard.untrusted_notice(marker_key)
+        wrap = lambda text: input_guard.enclose_untrusted(str(text), marker_key)
         messages = [
-            {"role": "system", "content": REPLY_SYSTEM},
+            {"role": "system", "content": system},
             {
                 "role": "user",
                 "content": (
                     f"工单：{seq} {issue['name']}\n"
-                    f"工单描述：\n{issue_to_text(issue)[:1200]}\n\n"
-                    f"我上次交付的内容：\n{last_delivery}\n\n"
-                    f"同事新发来的消息（按时间从旧到新）：\n{said}"
+                    f"工单描述：\n{wrap(issue_to_text(issue)[:1200])}\n\n"
+                    f"我上次交付的内容：\n{wrap(last_delivery)}\n\n"
+                    f"同事新发来的消息（按时间从旧到新）：\n{wrap(said)}"
                 ),
             },
         ]
+        # SRC-3：回复路径复用主执行器的 tool loop，只开放只读 web_search。
+        # set_state / add_comment 不在白名单里——回复本身由 self.plane.add_comment 直发。
+        runtime = {
+            "issue": issue,
+            "project": project,
+            "store": self.store,
+            "source_urls": list(history_urls),
+        }
         try:
             # MEM-6：回复评论路径补齐模型保障，避免空闲卸载后仍用未加载模型 chat。
             if not self._ensure_model("reply", model, issue["id"]):
                 log.error("回复评论模型 %s 加载失败，本轮跳过回复", model)
                 return False
             self.store.mark_llm_activity()
-            data = providers.chat(
-                llm_cfg.get("base_url", "http://127.0.0.1:1234/v1"),
-                llm_cfg.get("api_key", "lm-studio"),
+            executor = get_executor(self.cfg.get("executor", "llm"), self.cfg)
+            choice, _ = executor._chat_with_tools(
+                str(llm_cfg.get("base_url", "http://127.0.0.1:1234/v1")).rstrip("/"),
+                str(llm_cfg.get("api_key", "lm-studio")),
                 model,
                 messages,
-                max_tokens=int(llm_cfg.get("max_tokens", 900)),
-                timeout=300,
+                int(llm_cfg.get("max_tokens", 900)),
+                0.3,
+                False,
+                True,
+                runtime,
+                marker_key,
+                str(llm_cfg.get("provider") or ""),
+                tool_allowlist=["web_search"],
             )
-            reply = (data["choices"][0]["message"].get("content") or "").strip()
+            reply = (choice.get("message", {}).get("content") or "").strip()
         except Exception as exc:  # noqa: BLE001
             log.warning("回复评论的 LLM 调用失败: %s", exc)
             return False
@@ -1380,6 +1433,11 @@ class Worker:
         quoted = comment_plain(new_sorted[-1])[:200]
         html = f"<blockquote><p>{html_lib.escape(quoted)}</p></blockquote>" + md_to_html(reply)
         self.plane.add_comment(project["id"], issue["id"], html)
+        # SRC-3：回复路径若现场搜到新链接，合并历史后落盘，供下一次追问继续继承。
+        self.store.set_reply_sources(
+            issue["id"],
+            extract_source_urls(history_urls + list(runtime.get("source_urls") or [])),
+        )
         fresh = self.plane.comments(project["id"], issue["id"])
         self.store.set_reply(
             issue["id"],

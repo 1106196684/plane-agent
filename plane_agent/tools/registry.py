@@ -47,10 +47,14 @@ def _state_enum(runtime: dict | None) -> list[str]:
     return [s.get("name", "") for s in (runtime.get("states") or []) if s.get("name")]
 
 
-def tool_defs(runtime: dict | None = None) -> list[dict]:
-    """返回 OpenAI 兼容的 function calling 定义。"""
+def tool_defs(runtime: dict | None = None, names=None) -> list[dict]:
+    """返回 OpenAI 兼容的 function calling 定义；names 非空时只返回白名单工具。
+
+    SRC-3：回复路径只开放 web_search，不能靠「提示词叫模型别用」来约束，
+    必须从暴露给模型的工具定义层就收口。
+    """
     states = _state_enum(runtime)
-    return [
+    defs = [
         {
             "type": "function",
             "function": {
@@ -126,10 +130,21 @@ def tool_defs(runtime: dict | None = None) -> list[dict]:
             },
         },
     ]
+    if names is None:
+        return defs
+    allowed = set(names)
+    return [d for d in defs if d["function"]["name"] in allowed]
 
 
-def validate(name: str, args: dict, runtime: dict | None) -> str | None:
-    """语义校验：返回 None=通过，否则返回给模型看的明确错误文本。"""
+def validate(name: str, args: dict, runtime: dict | None, *, allowed=None) -> str | None:
+    """语义校验：返回 None=通过，否则返回给模型看的明确错误文本。
+
+    allowed 为 SRC-3 白名单；即使模型幻觉出一个未暴露的工具，也在 dispatch
+    前被拦下，不产生任何副作用。
+    """
+    if allowed is not None and name not in set(allowed):
+        names = ", ".join(sorted(set(allowed))) or "（无）"
+        return f"当前路径不允许使用工具：{name}。可用工具：{names}。"
     if name not in {d["function"]["name"] for d in tool_defs(runtime)}:
         return f"未知工具：{name}。可用工具：web_search, read_issue, set_state, add_comment。"
     if not isinstance(args, dict):
@@ -177,9 +192,11 @@ def validate(name: str, args: dict, runtime: dict | None) -> str | None:
     return None
 
 
-def dispatch(name: str, args: dict, cfg: dict, runtime: dict | None = None) -> str:
+def dispatch(
+    name: str, args: dict, cfg: dict, runtime: dict | None = None, *, allowed=None
+) -> str:
     """执行工具并返回可回填 role=tool 的文本。永不抛异常。"""
-    err = validate(name, args, runtime)
+    err = validate(name, args, runtime, allowed=allowed)
     if err:
         return f"工具参数错误：{err}请修正后重试。"
 
