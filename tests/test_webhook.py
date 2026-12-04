@@ -14,7 +14,6 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 from urllib.error import HTTPError
-from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from plane_agent.adapter.webhook import EventDedupe, WebhookReceiver
@@ -214,20 +213,43 @@ class WebhookReceiverTests(unittest.TestCase):
                 r.dedupe.close()
 
     def test_sse_auth_rejects_bad_token_and_origin(self):
-        qs = urlencode({"token": SSE_TOKEN})
-        url = f"{self.base}/events?{qs}"
+        url = f"{self.base}/events"
         with self.assertRaises(HTTPError) as ctx:
-            urlopen(Request(f"{self.base}/events?token=wrong", headers={"Origin": ORIGIN}), timeout=5)
+            urlopen(Request(url, headers={"X-SSE-Token": "wrong", "Origin": ORIGIN}), timeout=5)
         self.assertEqual(ctx.exception.code, 403)
 
         with self.assertRaises(HTTPError) as ctx:
-            urlopen(Request(url, headers={"Origin": "http://evil.example"}), timeout=5)
+            urlopen(Request(url, headers={"X-SSE-Token": SSE_TOKEN, "Origin": "http://evil.example"}), timeout=5)
+        self.assertEqual(ctx.exception.code, 403)
+
+    def test_sse_rejects_token_in_query(self):
+        """token 只能走 header，URL query 传 token 一律拒绝。"""
+        url = f"{self.base}/events?token={SSE_TOKEN}"
+        with self.assertRaises(HTTPError) as ctx:
+            urlopen(Request(url, headers={"Origin": ORIGIN}), timeout=5)
+        self.assertEqual(ctx.exception.code, 403)
+
+    def test_sse_options_preflight(self):
+        """自定义 header 触发的 CORS 预检：合法 Origin 放行、非法 Origin 拒绝。"""
+        url = f"{self.base}/events"
+        req = Request(url, method="OPTIONS", headers={
+            "Origin": ORIGIN,
+            "Access-Control-Request-Method": "GET",
+            "Access-Control-Request-Headers": "x-sse-token",
+        })
+        with urlopen(req, timeout=5) as resp:
+            self.assertEqual(resp.status, 204)
+            self.assertEqual(resp.headers.get("Access-Control-Allow-Origin"), ORIGIN)
+            self.assertEqual(resp.headers.get("Access-Control-Allow-Headers"), "X-SSE-Token")
+        bad = Request(url, method="OPTIONS", headers={"Origin": "http://evil.example"})
+        with self.assertRaises(HTTPError) as ctx:
+            urlopen(bad, timeout=5)
         self.assertEqual(ctx.exception.code, 403)
 
     def test_sse_broadcast_delivers_signal(self):
-        qs = urlencode({"token": SSE_TOKEN})
-        url = f"{self.base}/events?{qs}"
-        with urlopen(Request(url, headers={"Origin": ORIGIN}), timeout=10) as resp:
+        url = f"{self.base}/events"
+        headers = {"X-SSE-Token": SSE_TOKEN, "Origin": ORIGIN}
+        with urlopen(Request(url, headers=headers), timeout=10) as resp:
             self.assertEqual(resp.status, 200)
             self.assertEqual(resp.readline().strip(), b": connected")
             raw, headers = _signed(_event("evt-sse"))

@@ -1,5 +1,14 @@
 # 变更说明
 
+## v0.8.2-alpha · 2026-12-04 · SSE token 改走请求头（WH-4 安全加固）
+
+基线 HEAD `583db9e`。把 SSE 鉴权 token 从 URL query 迁到 `X-SSE-Token` 请求头，避免 token 残留在浏览器历史、代理日志与脚本配置里。
+
+- **接收器**：`GET /events` 改为从 `X-SSE-Token` 头读 token；query 传 token 一律 403（新增 `test_sse_rejects_token_in_query` 防回归）。
+- **CORS 预检**：新增 `do_OPTIONS`，只对 `/events` 且 Origin 在白名单的预检放行 204，回 `Access-Control-Allow-Headers: X-SSE-Token`、`Access-Control-Allow-Methods: GET, OPTIONS`、Max-Age 86400；非法 Origin 的预检 403。
+- **油猴脚本**：升 0.7-sse-header。原生 `EventSource` 无法自定义 header，改用 `fetch` + `ReadableStream` 手动解析 SSE 帧（`data: changed` 触发 `triggerReload()`）；token 拆到 `plane-autorefresh:sse-token`（localStorage 优先，占位符兜底），URL 不再带 token；保留 busy check / 滚动保持 / 800ms 防抖 / 失败 3 次回退轮询 / 30s 重连。
+- **验证**：新增 2 项测试（query 拒绝、OPTIONS 预检正负例），`tests/test_webhook.py` 17 项全过；`check_all` 六步全绿（85 AST / 413 单测 / 20 评测 / 9 prompt / diff 干净 / 凭据零命中）；`node --check` 油猴脚本语法通过。
+
 ## v0.8.1-alpha · 2026-12-04 · Webhook 双需求批：一个事件源喂两个消费者（WH-1~5）
 
 基线 HEAD `583db9e`（V2 架构批，已推送）。需求：① webhook 叫醒 agent 提速感知；② SSE 推浏览器替代油猴 10 秒轮询。**一个事件源、一个接收器、两个消费者**——Plane 只建 1 个 webhook，agent 内嵌 1 个接收器（两端点），不为两个需求各配一套验签/进程。已按产品会话评审修订的 P0-1/P0-2/P1-3/P1-4 硬约束逐条落地。

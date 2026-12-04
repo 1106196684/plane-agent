@@ -27,12 +27,13 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import urlparse
 
 log = logging.getLogger("plane-agent.webhook")
 
 SIGNATURE_HEADER = "X-Plane-Signature"
 WEBHOOK_SECRET_ENV = "PLANE_WEBHOOK_SECRET"
+SSE_TOKEN_HEADER = "X-SSE-Token"
 MAX_BODY_BYTES = 1024 * 1024
 SSE_KEEPALIVE_SECONDS = 15
 TTL_DAYS = 7
@@ -279,9 +280,28 @@ class WebhookReceiver:
                     receiver.log.info("webhook 事件 %s 重复投递，忽略", key[:16])
                 self._send_json(200, {"ok": True})
 
+            def do_OPTIONS(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler 签名
+                # 浏览器带自定义 header 跨域会先发预检；只对 /events 放行，
+                # 且仍需 Origin 在白名单内，避免给任意站点开 CORS 口子。
+                if urlparse(self.path).path != "/events":
+                    self._send_json(404, {"error": "not found"})
+                    return
+                origin = self.headers.get("Origin", "")
+                if not origin or origin not in receiver._allowed_origins:
+                    self._send_json(403, {"error": "forbidden"})
+                    return
+                self.send_response(204)
+                self.send_header("Access-Control-Allow-Origin", origin)
+                self.send_header("Access-Control-Allow-Methods", "GET, OPTIONS")
+                self.send_header("Access-Control-Allow-Headers", SSE_TOKEN_HEADER)
+                self.send_header("Access-Control-Max-Age", "86400")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
             def _sse(self) -> None:
-                parsed = urlparse(self.path)
-                token = (parse_qs(parsed.query).get("token") or [""])[0]
+                # token 必须走请求头，不再读 URL query——避免 SSE URL 出现在
+                # 浏览器历史、代理日志和脚本配置里造成泄露。
+                token = self.headers.get(SSE_TOKEN_HEADER, "")
                 origin = self.headers.get("Origin", "")
                 if not receiver.sse_allowed(token, origin):
                     receiver.log.warning("SSE 订阅被拒绝：token 或 Origin 不匹配")
