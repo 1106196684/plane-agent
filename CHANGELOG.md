@@ -1,5 +1,22 @@
 # 变更说明
 
+## 部署修复记录 · 2026-12-05 · Plane webhook SSRF 白名单从未生效（真机发现）
+
+**真机验收推翻了此前的部署结论**：`webhook_logs` 表 182 条历史投递全部返回 `400`，响应体 `Webhook URL rejected: Access to private/internal networks is not allowed`——这是 **Plane 自己的 SSRF 防护**拒绝，不是我们的接收器。也就是说，此前 watch.log 里的 `issue` 事件是容器内手动 POST 的自造 payload，**真实 webhook 一条都没到过接收器**。
+
+**根因**：Plane compose 用 `${WEBHOOK_ALLOWED_HOSTS}` 变量插值，启动时通过 `docker compose --env-file plane.env up -d` 把 `plane.env` 注入。昨天改完 `plane.env` 只做了 `docker restart`，而 restart **不会重新读 env-file**，导致 api/worker 容器内该变量始终为空（`printenv` 实测空）。白名单从未加载。
+
+**修复**：`docker compose --env-file plane.env up -d --force-recreate --no-deps api worker`，重建后两容器内 `WEBHOOK_ALLOWED_HOSTS=host.docker.internal` 生效。注意不要漏 `--env-file plane.env`——compose 默认找 `.env`，而本部署只有 `plane.env`。
+
+**真机验证（全部通过）**：
+- PATCH 真实工单 → Plane 投递 `200 {"ok": true}`（此前全是 400）→ 接收器去重库 4→5、日志 `webhook 事件 issue (sha256:7a27d69fd) 已分发`。
+- 唤醒延迟：`已分发` 与 worker 下一轮 `资源闸门拒绝` 同一秒（<1 秒），webhook 令牌链路真机生效。
+- 幂等（§5.1）：取真实 payload 原样连投两次，两次 200、去重库只增 1 条，键算法 `sha256:` 与代码一致。真实 payload 顶层带 `event`/`action`（§5.2 证实），`data.updated_at` 为工单业务时间，重试重发原 payload 幂等成立。
+- SSE 端到端（§8）：订阅 `/events`（header token）→ PATCH 工单 → 收到 `data: changed`，链路打通。
+- Origin 同源（§5.3）：`config.json` 的 `base_url=http://localhost:8080` 与浏览器同源，实测 header+Origin 200。
+
+**遗留**：资源闸门 `min_free_ram_mb=4096` 仍挡住执行（实测可用 RAM 1800~2600MB 长期低于阈值），工单会被 `ram_low` 拒绝。webhook 只提前 tick，不改判据——这是当前唯一未打通的环节，需用户决定阈值。
+
 ## v0.8.3-alpha · 2026-12-05 · 代码层验收整改：脚本去明文 token + 纳入版本控制
 
 基线 HEAD `06dd5c3`。按代码层验收意见 §7 两项非阻断建议整改。
