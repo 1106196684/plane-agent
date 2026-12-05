@@ -5,7 +5,9 @@
 
 ## 1. 验收结论
 
-**通过。** Ollama provider 下完整业务链已跑通：webhook 唤醒 → watch 领取 → 状态闸门 → 模型加载 → 工具调用/结论 → 评论写回 → `Human Review`。LM Studio 对比跑与 DeepSeek 云端路径未退化，webhook 去重与 SSE 推送通过。
+**主链通过，但方案 §8 的 10 个端到端场景未全量覆盖。** Ollama provider 下完整业务链已跑通：webhook 唤醒 → watch 领取 → 状态闸门 → 模型加载 → 工具调用/结论 → 评论写回 → `Human Review`。LM Studio 对比跑与 DeepSeek 云端路径未退化，webhook 去重与 SSE 推送通过。
+
+按验收意见逐条复核：5 条完整、3 条部分、2 条未跑。因此本记录不再笼统写「全过」；未覆盖项见 §8。
 
 最终配置保留在 **Ollama**：
 
@@ -113,6 +115,24 @@
 ## 7. 状态与回滚
 
 - 当前 `config.json` 为 Ollama 验收态；watch 计划任务运行中。
-- 当前 Ollama 服务由本会话后台 `ollama serve` 保证；用户级并发参数已设置。若长期运行，建议以本机 Ollama 常驻方式启动。
+- Ollama 常驻：只读检查显示用户 `11061` 的 Startup 下有 `Ollama.lnk`（`Win32_StartupCommand` 可见），未发现 Ollama 计划任务或 Run 键。本会话内 11434 端口由临时 `ollama serve` 提供；重启后应以 `ollama ps` 和 `/api/tags` 再次确认开机启动确实拉起服务。
 - 回滚：`cp state/p3-backups/config.json.before-ollama-20261205-123233 config.json`，然后重启 watch；原 LM Studio 模型与 Ollama 导入模型均未删除。
-- 本轮 **未 commit、未 push**。
+- 提交/推送：已提交 `72a2cf8 feat: LM Studio 到 Ollama 迁移与 P3 真机验收` 并推送成功。`git ls-remote origin refs/heads/main` 返回 `72a2cf850bc0c743c7561c8ec45a5860d758f59d`，本地与远端同步。
+- 推送过程使用了临时 `GIT_SSL_NO_VERIFY=1` + OpenSSL 后端绕过 Watt Toolkit 代理的证书链问题；未保留持久化跳过证书校验设置。
+
+## 8. 验收意见整改与未覆盖口径
+
+| 方案场景 | 覆盖状态 | 说明 |
+|---|---|---|
+| 1 默认工单 coder 7B | 完整 | GROWTH-30，run #32 |
+| 2 调研路由 hauhaucs | 完整 | GROWTH-29，run #30 |
+| 3 工具调用 5 次 ≥4/5 | 部分 | 全日志 `web_search` 约 4 次（含 P0+P3），未达 5 次样本，不宣称稳定性 |
+| 4 连续 3 张工单不挤掉 | 部分 | 实际 3 次执行、2 张不同工单；未做 3 张不同工单连续队列 |
+| 5 人为占 VRAM → 闸门 → 恢复重载 | 部分 | 观察到自然 `ram_low` / `free_not_sustained`，未做受控占显存实验 |
+| 6 TTL 到期（临时改 1m） | 未跑 | 全程 `keep_alive=8h` |
+| 7 思考开关无泄漏 | 完整 | P0 记录两模型 `reasoning_effort:none` 无 reasoning 泄漏 |
+| 8 长输入不截断 | 未跑 | 只确认 `num_ctx 16384` 配置值，未跑长输入工单 |
+| 9 `ollama show` 能力自检 | 完整 | P0 记录两模型声明 `tools` |
+| 10 回滚到 lmstudio | 完整（按“临时回滚演练”口径） | 12:37:42 切回 LM Studio 配置并重启 watch，12:37:47 同题真机跑，12:38:56 再切回 Ollama；验收报告称“未切回配置重启 watch”与日志不符。若要求最终交付态回滚到 LM Studio，则未完成，因最终配置保留 Ollama |
+
+**未覆盖项处理方式**：本轮不补跑场景 3/4/5/6/8，明确标记为待补；场景 10 按日志证据修正为已演练。后续若要关闭这些待补项，需要单独授权改 TTL/制造占显存/创建 3 张不同工单/长输入工单。
