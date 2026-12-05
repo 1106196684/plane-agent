@@ -286,13 +286,14 @@ local_model:
 
 ### 2. 油猴脚本：看板只在"该刷"时刷
 
-脚本在 [`scripts/userscript/plane-autorefresh.user.js`](scripts/userscript/plane-autorefresh.user.js)（v0.9-three-gates），装到油猴/篡改猴后，**刷新必须同时过三闸**：
+脚本在 [`scripts/userscript/plane-autorefresh.user.js`](scripts/userscript/plane-autorefresh.user.js)（v0.10-state-sig），装到油猴/篡改猴后，**刷新必须同时过三闸 + 状态判据**：
 
 | 闸 | 判据 | 不满足时 |
 | --- | --- | --- |
 | 操作者闸 | SSE 帧里的 `actor` 不等于当前登录用户（`/api/users/me/` 取 ID 并缓存） | 自己改的 → 不刷；拿不到 actor/me → 保守不刷 |
 | 静默闸 | 连续 30 秒无键鼠操作（`keydown/input/pointerdown/scroll/focusin` 计时） | 忙时事件**入队延后不丢弃**，5 分钟兜底丢弃 |
 | 相关性闸 | SSE 帧里的 `project` 与当前 URL 的 project UUID 一致 | 别的项目的变动 → 不刷；判不出 → 保守不刷 |
+| 状态判据 | `computeStateSig()` 只取工单集合 + 每单 `state`，按 id 排序；**不含 `updated_at`** | 评论/改描述/改字段只动 `updated_at` → 不刷；只有 state 或集合变化才刷 |
 
 刷新前还有 TOCTOU 二次检查 + 签名复核（数据相对上次刷新没变则不刷）+ 5 秒冷却，多个事件合并成一次刷新。SSE 断线后自动回退轮询（25 秒一轮），走同一套闸门。
 
@@ -303,7 +304,7 @@ localStorage.setItem('plane-autorefresh:sse-token', '<你的 SSE token>');
 localStorage.setItem('plane-autorefresh:sse-url', 'http://<宿主LAN-IP>:8765/events');
 ```
 
-没配 token 时 SSE 连不上，会回退纯轮询；换账号/清 cookie 后需清 `plane-autorefresh:me-id` 让操作者闸重新取 ID。若浏览器还装着旧脚本（只认 `changed` 行、无三闸），会恢复"频繁刷新"问题，必须更新到 v0.9。
+没配 token 时 SSE 连不上，会回退纯轮询；换账号/清 cookie 后需清 `plane-autorefresh:me-id` 让操作者闸重新取 ID。若浏览器还装着旧脚本（只认 `changed` 行、无三闸、或签名含 `updated_at`），会恢复"频繁刷新"问题，必须更新到 v0.10。
 
 设计取舍与验收口径见 [`docs/看板刷新三闸验收记录.md`](docs/看板刷新三闸验收记录.md)。脚本行为测试（含端到端时序与变异体对照）：`node tests/userscript_three_gates.test.js`。
 

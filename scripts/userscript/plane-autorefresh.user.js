@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         Plane 看板自动刷新（三闸静默版）
 // @namespace    local-plane-agent
-// @version      0.9-three-gates
-// @description  只在「非我造成 + 我静默 30 秒 + 与当前项目相关」时刷新：agent webhook SSE 结构化信号 + 断线轮询兜底，都走同一套闸门，避免编辑内容被刷掉
+// @version      0.10-state-sig
+// @description  只在「非我造成 + 我静默 30 秒 + 与当前项目相关 + 工单状态集合变动」时刷新：agent webhook SSE 结构化信号 + 断线轮询兜底，都走同一套闸门，避免编辑内容被刷掉
 // @match        *://*/*
 // @run-at       document-idle
 // @grant        none
@@ -180,6 +180,19 @@
     return await r.json();
   }
 
+  // ---- 状态签名：全脚本唯一的「变化判据」单点收口（SIG-1）----
+  // 只取工单集合 + 每单的 state，按 id 排序消除 API 返回顺序抖动。
+  // 刻意不含 updated_at：Plane 里写评论/改描述/改字段都会刷新它，但那些都不该触发看板刷新。
+  // queueTick 复核与 poll 兜底都必须调用本函数，禁止各自内联拼串。
+  function computeStateSig(list) {
+    if (!Array.isArray(list)) return '';
+    return list
+      .map(x => ({ id: String(x.id || ''), state: String(x.state || x.state__name || '') }))
+      .sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+      .map(x => `${x.id}:${x.state}`)
+      .join('|');
+  }
+
   // ---- 相关性闸：SSE 带 project 时须与当前项目一致；判不出就保守跳过 ----
   function relevantProject(projectId) {
     if (!projectId) return false;                 // 无 project 字段 → 保守跳过
@@ -218,6 +231,12 @@
 
   function handleSseSignal(sig) {
     if (!sig || typeof sig !== 'object') { log('SSE 非 JSON 帧，忽略'); return; }
+    // 事件层早退（SIG-2）：评论只动 updated_at、不动工单状态，不入队。
+    // 服务端广播逻辑不动——webhook 唤醒 agent 是另一个消费者，过滤只在前端脚本。
+    if (sig.event === 'issue_comment') {
+      log('事件闸：评论事件，状态未变，跳过');
+      return;
+    }
     if (!actorAllowsRefresh(sig.actor)) return;
     enqueueRefresh('sse-change', sig);
   }
@@ -250,9 +269,9 @@
     fetchIssues(ctx).then((rows) => {
       if (!rows) { log('签名复核：拿不到数据，放弃刷新'); return; }
       const list = Array.isArray(rows) ? rows : (rows.results || []);
-      const sig = list.map(x => `${x.id}:${x.state__name || x.state || ''}:${x.updated_at || ''}`).join('|');
+      const sig = computeStateSig(list);
       if (lastReloadSig !== null && sig === lastReloadSig) {
-        log('签名复核：数据相对上次刷新未变，放弃刷新');
+        log('签名复核：工单状态集合相对上次刷新未变，放弃刷新');
         return;
       }
       lastReloadSig = sig;
@@ -293,12 +312,12 @@
       const rows = await fetchIssues(ctx);
       if (!rows) { log('poll: no data'); return; }
       const list = Array.isArray(rows) ? rows : (rows.results || []);
-      const sig = list.map(x => `${x.id}:${x.state__name || x.state || ''}:${x.updated_at || ''}`).join('|');
+      const sig = computeStateSig(list);
       setBadge(`AR ✓ ${list.length} 项 · ${lastSeenSig === null ? '基线' : '监测中'}`, true);
       if (lastSeenSig !== null && sig !== lastSeenSig) {
-        // 轮询路径无 actor，用「静默闸 + 相关性闸 + 数据变化」入队，走同一队列
+        // 轮询路径无 actor，用「静默闸 + 相关性闸 + 状态集合变动」入队，走同一队列
         if (!isSilent() || userIsBusy()) {
-          log('poll: 数据变了但用户未静默，入队等待');
+          log('poll: 状态变了但用户未静默，入队等待');
         }
         enqueueRefresh('poll-change', { project: ctx.pid, entity: null });
       }
@@ -403,8 +422,9 @@
   }
 
   log('started', location.href, '| three gates: actor + silent(30s) + relevant',
+      '| state-sig: id+state sorted, no updated_at',
       '| SSE first, poll fallback', POLL_MS / 1000, 's');
-  flashBadge('AR v0.9 三闸静默脚本已注入', 4000);
+  flashBadge('AR v0.10 三闸+状态判据脚本已注入', 4000);
   connectSSE();
   poll();
 })();

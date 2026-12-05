@@ -58,8 +58,10 @@ function buildGates({ meId = 'me-user', activityAt = Date.now() } = {}) {
 // 共享 lastSeenSig / lastReloadSig / pendingRefresh，驱动真实时序。源码断言看不到
 // 「poll 写基线 → 复核被掐死」的跨函数状态污染，只有把函数真跑起来才能覆盖。
 const FLOW = {
+  sig: extract(SOURCE, 'function computeStateSig(list)', '// ---- 相关性闸'),
   relevant: extract(SOURCE, 'function relevantProject(projectId)', '// ---- 操作者闸'),
   enqueue: extract(SOURCE, 'function enqueueRefresh(reason, signal)', 'function handleSseSignal(sig)'),
+  handle: extract(SOURCE, 'function handleSseSignal(sig)', '// ---- 队列检查'),
   tick: extract(SOURCE, 'function queueTick()', '// ---- 轮询兜底'),
   poll: extract(SOURCE, 'async function poll()', 'function sseUrl()'),
 };
@@ -92,14 +94,18 @@ function buildFlow(overrides = {}) {
     function parseCtx() { return { slug: 'acme', pid: 'P1' }; }
     function fetchIssues() { return Promise.resolve(__state.rows.slice()); }
     ${GATES}
+    ${ACTOR_GATE}
+    ${overrides.sig || FLOW.sig}
     ${FLOW.relevant}
     ${FLOW.enqueue}
+    ${FLOW.handle}
     ${overrides.tick || FLOW.tick}
     ${overrides.poll || FLOW.poll}
     globalThis.API = {
-      poll, queueTick, enqueueRefresh,
+      poll, queueTick, enqueueRefresh, handleSseSignal, computeStateSig,
       setRows: (rows) => { __state.rows = rows; },
       advance: (ms) => { __state.now += ms; },
+      busy: () => { lastActivityAt = __state.now; },
       flush: () => { const q = __state.timeouts.splice(0); q.forEach((t) => t.fn()); },
       state: () => ({ lastSeenSig, lastReloadSig, pending: pendingRefresh, reloads: __state.reloads }),
     };
@@ -178,6 +184,24 @@ async function main() {
     check('SSE 结构化 JSON 主路径', /JSON\.parse\(jsonLine\)/.test(SOURCE));
     check('changed 兼容行保留', /d === 'changed'/.test(SOURCE));
   }
+  section('SIG-1/SIG-2 源码断言：状态签名单点收口 + 评论事件早退');
+  {
+    const sigFn = FLOW.sig;
+    const tick = FLOW.tick;
+    const poll = FLOW.poll;
+    check('computeStateSig 唯一函数存在', /function computeStateSig\(list\)/.test(sigFn));
+    check('签名只取 id + state/state__name', /String\(x\.state \|\| x\.state__name \|\| ''\)/.test(sigFn));
+    check('签名按 id 排序', /\.sort\(/.test(sigFn));
+    check('签名函数体内无 updated_at', !/updated_at/.test(sigFn));
+    check('签名函数体内无 title/desc/labels/assignee 等非状态字段',
+      !/title|description|labels|assignee|priority/.test(sigFn));
+    check('queueTick 复核调用 computeStateSig', /computeStateSig\(list\)/.test(tick) && !/updated_at/.test(tick));
+    check('poll 检测调用 computeStateSig', /computeStateSig\(list\)/.test(poll) && !/updated_at/.test(poll));
+    check('两处调用点都指向同一函数', (sigFn.match(/function computeStateSig/g) || []).length === 1);
+    check('SSE 评论事件早退', /sig\.event === 'issue_comment'/.test(FLOW.handle));
+    check('早退在 actor 闸之前', FLOW.handle.indexOf('issue_comment') < FLOW.handle.indexOf('actorAllowsRefresh'));
+  }
+
   section('P1 端到端：轮询入队 → 复核 → 刷新（bug 修复验证）');
   {
     // 复现 bug 的三步：poll 发现 B、入队、poll 推进 lastSeenSig；随后复核必须仍放行
@@ -228,6 +252,140 @@ async function main() {
     f.advance(31000); f.queueTick(); await settle(); f.flush();
     check('SSE 主路径也能走完刷新', f.state().reloads === 1);
     check('刷新后 lastReloadSig 落定', f.state().lastReloadSig !== null);
+  }
+  section('SIG-4 端到端场景 1：agent 连写 3 条评论、state 不变 → 0 次刷新');
+  {
+    const f = buildFlow();
+    f.setRows(ROWS_A); await f.poll();
+    for (let i = 0; i < 3; i++) {
+      f.handleSseSignal({ event: 'issue_comment', action: 'created', actor: 'd1be38a0-agent', project: 'P1' });
+    }
+    check('评论事件不入队', !f.state().pending);
+    f.advance(31000); f.queueTick(); await settle(); f.flush();
+    check('3 条评论后零刷新', f.state().reloads === 0);
+  }
+  section('SIG-4 端到端场景 2：state A→B→C 中间夹评论 → 恰好刷新一次（多事件合并）');
+  {
+    const f = buildFlow();
+    f.setRows([{ id: 'i1', state: 'Ready for AI', updated_at: 't1' }]); await f.poll();
+    f.handleSseSignal({ event: 'issue', action: 'updated', actor: 'd1be38a0-agent', project: 'P1' });
+    f.setRows([{ id: 'i1', state: 'AI Developing', updated_at: 't2' }]);
+    f.handleSseSignal({ event: 'issue_comment', action: 'created', actor: 'd1be38a0-agent', project: 'P1' });
+    f.handleSseSignal({ event: 'issue', action: 'updated', actor: 'd1be38a0-agent', project: 'P1' });
+    f.setRows([{ id: 'i1', state: 'Human Review', updated_at: 't3' }]);
+    f.advance(31000); f.queueTick(); await settle(); f.flush();
+    check('多事件合并为恰好一次刷新', f.state().reloads === 1);
+  }
+  section('SIG-4 端到端场景 3：改标题/描述、state 不变 → 0 次刷新');
+  {
+    const f = buildFlow();
+    f.setRows([{ id: 'i1', state: 'Ready for AI', title: 'old', description: 'old', updated_at: 't1' }]);
+    await f.poll();
+    // 先完成一次真实状态变动，让复核基线落定（null 表示尚未刷过，首次复核必然放行）
+    f.setRows([{ id: 'i1', state: 'AI Developing', title: 'old', description: 'old', updated_at: 't2' }]);
+    f.handleSseSignal({ event: 'issue', action: 'updated', actor: 'd1be38a0-agent', project: 'P1' });
+    f.advance(31000); f.queueTick(); await settle(); f.flush();
+    check('前置：state 变动已刷新一次', f.state().reloads === 1);
+    // 现在只改标题/描述，state 不动
+    f.advance(6000); // 越过冷却
+    f.setRows([{ id: 'i1', state: 'AI Developing', title: 'new title', description: 'new desc', updated_at: 't3' }]);
+    f.handleSseSignal({ event: 'issue', action: 'updated', actor: 'd1be38a0-agent', project: 'P1' });
+    f.advance(31000); f.queueTick(); await settle(); f.flush();
+    check('非 state 字段变化不刷新', f.state().reloads === 1);
+  }
+  section('SIG-4 端到端场景 4：新增工单（集合变化）→ 刷 1 次');
+  {
+    const f = buildFlow();
+    f.setRows([{ id: 'i1', state: 'Ready for AI', updated_at: 't1' }]); await f.poll();
+    f.setRows([
+      { id: 'i1', state: 'Ready for AI', updated_at: 't1' },
+      { id: 'i2', state: 'Ready for AI', updated_at: 't2' },
+    ]);
+    f.handleSseSignal({ event: 'issue', action: 'created', actor: 'd1be38a0-agent', project: 'P1' });
+    f.advance(31000); f.queueTick(); await settle(); f.flush();
+    check('集合新增刷一次', f.state().reloads === 1);
+  }
+  section('SIG-4 端到端场景 5：SSE 在线、用户自己改 state → 0 次刷新（actor 闸）');
+  {
+    const f = buildFlow();
+    f.setRows([{ id: 'i1', state: 'Ready for AI', updated_at: 't1' }]); await f.poll();
+    f.setRows([{ id: 'i1', state: 'AI Developing', updated_at: 't2' }]);
+    f.handleSseSignal({ event: 'issue', action: 'updated', actor: 'me-user', project: 'P1' });
+    check('自己改的 state 不入队', !f.state().pending);
+    f.advance(31000); f.queueTick(); await settle(); f.flush();
+    check('自己改 state 零刷新', f.state().reloads === 0);
+  }
+  section('SIG-4 端到端场景 6：轮询兜底、评论改 updated_at 不改 state → 0 次刷新');
+  {
+    const f = buildFlow();
+    f.setRows([{ id: 'i1', state: 'Ready for AI', updated_at: 't1' }]); await f.poll();
+    const sigBefore = f.state().lastSeenSig;
+    // 模拟 agent 写评论：updated_at 与描述变了，但 state 没变
+    f.setRows([{ id: 'i1', state: 'Ready for AI', updated_at: 't9', description: 'commented' }]);
+    await f.poll();
+    check('轮询状态签名不变', f.state().lastSeenSig === sigBefore);
+    check('轮询未因评论入队', !f.state().pending);
+    f.advance(31000); f.queueTick(); await settle(); f.flush();
+    check('轮询路径零刷新', f.state().reloads === 0);
+  }
+  section('SIG-4 端到端场景 7：API 顺序因 updated_at 重排、集合与 state 不变 → 0 次刷新');
+  {
+    const f = buildFlow();
+    const rows = [
+      { id: 'i1', state: 'Ready for AI', updated_at: 't1' },
+      { id: 'i2', state: 'AI Developing', updated_at: 't2' },
+    ];
+    f.setRows(rows); await f.poll();
+    const sigBefore = f.state().lastSeenSig;
+    // updated_at 翻转导致 API 顺序重排，但集合与 state 完全一致
+    f.setRows([{ ...rows[1], updated_at: 't3' }, { ...rows[0], updated_at: 't4' }]);
+    await f.poll();
+    check('排序后状态签名不变', f.state().lastSeenSig === sigBefore);
+    check('顺序重排未入队', !f.state().pending);
+    f.advance(31000); f.queueTick(); await settle(); f.flush();
+    check('顺序重排零刷新', f.state().reloads === 0);
+  }
+  section('SIG-4 端到端场景 8：state 变了但用户在打字 → 延后到静默后刷新');
+  {
+    const f = buildFlow();
+    f.setRows([{ id: 'i1', state: 'Ready for AI', updated_at: 't1' }]); await f.poll();
+    f.setRows([{ id: 'i1', state: 'AI Developing', updated_at: 't2' }]);
+    f.handleSseSignal({ event: 'issue', action: 'updated', actor: 'd1be38a0-agent', project: 'P1' });
+    f.busy(); // 用户开始打字
+    f.queueTick(); await settle(); f.flush();
+    check('打字期间不刷新', f.state().reloads === 0 && !!f.state().pending);
+    f.advance(31000); // 静默满 30s
+    f.queueTick(); await settle(); f.flush();
+    check('静默后补刷一次', f.state().reloads === 1);
+  }
+  section('SIG-4 变异体对照：含 updated_at 或去 sort 的签名必须被判失败');
+  {
+    // 变异体 A：把「只投影 id+state」的签名恢复成含 updated_at 的旧写法。
+    // 必须同时改两处：第一个 map 保留 updated_at，第二个 map 拼进签名——只改后者会因第一步投影丢字段而无效。
+    const mutantA = FLOW.sig
+      .replace("state: String(x.state || x.state__name || '') })",
+               "state: String(x.state || x.state__name || ''), updated_at: x.updated_at })")
+      .replace('.map(x => `${x.id}:${x.state}`)',
+               '.map(x => `${x.id}:${x.state}:${x.updated_at}`)');
+    check('变异体 A 构造成功（两处替换都命中）',
+      mutantA !== FLOW.sig && /updated_at: x\.updated_at/.test(mutantA) && /\$\{x\.updated_at\}/.test(mutantA));
+    const fa = buildFlow({ sig: mutantA });
+    fa.setRows([{ id: 'i1', state: 'Ready for AI', updated_at: 't1' }]); await fa.poll();
+    fa.setRows([{ id: 'i1', state: 'Ready for AI', updated_at: 't9' }]); await fa.poll();
+    fa.advance(31000); fa.queueTick(); await settle(); fa.flush();
+    check('变异体 A（含 updated_at）被抓：评论导致多刷', fa.state().reloads === 1);
+    // 变异体 B：整行删掉 sort → 场景 7（顺序重排）会多刷一次
+    const mutantB = FLOW.sig.replace(/\s*\.sort\(\(a, b\) => \(a\.id < b\.id \? -1 : a\.id > b\.id \? 1 : 0\)\)/, '');
+    check('变异体 B 构造成功（替换命中）', mutantB !== FLOW.sig);
+    const fb = buildFlow({ sig: mutantB });
+    const rows = [
+      { id: 'i1', state: 'Ready for AI', updated_at: 't1' },
+      { id: 'i2', state: 'AI Developing', updated_at: 't2' },
+    ];
+    fb.setRows(rows); await fb.poll();
+    fb.setRows([{ ...rows[1], updated_at: 't3' }, { ...rows[0], updated_at: 't4' }]); await fb.poll();
+    fb.advance(31000); fb.queueTick(); await settle(); fb.flush();
+    check('变异体 B（去 sort）被抓：顺序重排导致多刷', fb.state().reloads === 1);
   }
   // 接收器侧：wakeup 不受过滤影响（Python 单测已覆盖，这里断言脚本不含唤醒逻辑）
   check('脚本不含 agent 唤醒/过滤逻辑（职责分离）', !/wakeup/.test(SOURCE));
