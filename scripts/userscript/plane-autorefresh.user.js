@@ -32,7 +32,8 @@
   // 浏览器脚本必须走前端端点 /api（session cookie 认证），/api/v1 只认 API token。
   const API_PREFIX = '/api';
 
-  let lastSig = null;
+  let lastSeenSig = null;   // poll 专用：数据变没变的检测基线，每轮 poll 更新，不参与刷新复核
+  let lastReloadSig = null; // queueTick 专用：真正 reload 前的签名，复核只跟它比
   let pollCount = 0;
   let badge = null;
   let badgeTimer = null;
@@ -250,11 +251,11 @@
       if (!rows) { log('签名复核：拿不到数据，放弃刷新'); return; }
       const list = Array.isArray(rows) ? rows : (rows.results || []);
       const sig = list.map(x => `${x.id}:${x.state__name || x.state || ''}:${x.updated_at || ''}`).join('|');
-      if (lastSig !== null && sig === lastSig) {
-        log('签名复核：数据未变，放弃刷新');
+      if (lastReloadSig !== null && sig === lastReloadSig) {
+        log('签名复核：数据相对上次刷新未变，放弃刷新');
         return;
       }
-      lastSig = sig;
+      lastReloadSig = sig;
       setTimeout(() => {
         // 三次检查（去抖后）
         if (!isSilent() || userIsBusy() || document.hidden) {
@@ -293,15 +294,15 @@
       if (!rows) { log('poll: no data'); return; }
       const list = Array.isArray(rows) ? rows : (rows.results || []);
       const sig = list.map(x => `${x.id}:${x.state__name || x.state || ''}:${x.updated_at || ''}`).join('|');
-      setBadge(`AR ✓ ${list.length} 项 · ${lastSig === null ? '基线' : '监测中'}`, true);
-      if (lastSig !== null && sig !== lastSig) {
+      setBadge(`AR ✓ ${list.length} 项 · ${lastSeenSig === null ? '基线' : '监测中'}`, true);
+      if (lastSeenSig !== null && sig !== lastSeenSig) {
         // 轮询路径无 actor，用「静默闸 + 相关性闸 + 数据变化」入队，走同一队列
         if (!isSilent() || userIsBusy()) {
           log('poll: 数据变了但用户未静默，入队等待');
         }
         enqueueRefresh('poll-change', { project: ctx.pid, entity: null });
       }
-      lastSig = sig;
+      lastSeenSig = sig;
     } catch (e) {
       setBadge('AR: 请求异常 — 看 console', false);
       log('poll error:', e && e.message ? e.message : e);

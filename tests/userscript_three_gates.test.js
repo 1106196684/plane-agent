@@ -28,14 +28,15 @@ function extract(src, startMarker, endMarker) {
   return src.slice(a, b);
 }
 
-const CONSTS = extract(SOURCE, 'const POLL_MS =', 'let lastSig');
+const CONSTS = extract(SOURCE, 'const POLL_MS =', 'let lastSeenSig');
 const GATES = extract(SOURCE, 'function isSilent()', 'function saveScroll()');
 const ACTOR_GATE = extract(SOURCE, 'function actorAllowsRefresh(actor)', '// ---- 挂待刷队列');
 
 const HARNESS = `
   ${CONSTS}
   let lastActivityAt = __activityAt;
-  let meId = __meId;
+  let meId = __meId, meResolved = true; // 桩住 resolveMe，避免异步 fetch 在测试里悬空
+  const localStorage = { getItem: () => null, setItem: () => {} };
   function log() {}
   function touch() { lastActivityAt = Date.now(); }
   ${GATES}
@@ -52,6 +53,65 @@ function buildGates({ meId = 'me-user', activityAt = Date.now() } = {}) {
   vm.runInContext(HARNESS, sandbox);
   return sandbox.API;
 }
+
+// P1 回归：把脚本里的 poll / enqueueRefresh / queueTick 原样抠出来，在同一 VM 上下文
+// 共享 lastSeenSig / lastReloadSig / pendingRefresh，驱动真实时序。源码断言看不到
+// 「poll 写基线 → 复核被掐死」的跨函数状态污染，只有把函数真跑起来才能覆盖。
+const FLOW = {
+  relevant: extract(SOURCE, 'function relevantProject(projectId)', '// ---- 操作者闸'),
+  enqueue: extract(SOURCE, 'function enqueueRefresh(reason, signal)', 'function handleSseSignal(sig)'),
+  tick: extract(SOURCE, 'function queueTick()', '// ---- 轮询兜底'),
+  poll: extract(SOURCE, 'async function poll()', 'function sseUrl()'),
+};
+
+function buildFlow(overrides = {}) {
+  const state = { now: 1000000, rows: [], timeouts: [], reloads: 0 };
+  const sandbox = {
+    __state: state,
+    Date: { now: () => state.now },
+    console: { info() {} },
+    document: { hidden: false, activeElement: null, querySelector: () => null },
+    location: { pathname: '/acme/projects/P1/issues/', reload: () => { state.reloads++; } },
+    setTimeout: (fn, ms) => { state.timeouts.push({ fn, ms }); return state.timeouts.length; },
+    setInterval: () => 0, // queueTick 片段附带脚本里的队列定时器注册，测试里不真跑
+    Promise,
+  };
+  const harness = `
+    ${CONSTS}
+    let lastSeenSig = null, lastReloadSig = null, pendingRefresh = null;
+    let lastActivityAt = __state.now, lastReloadAt = 0, pollInFlight = false, pollCount = 0;
+    let meId = 'me-user', meResolved = true; // resolveMe 已被 GATES 片段带进来，桩住避免真发 fetch
+    let probeDone = true, sseAbort = null, sseFailures = 0, pollTimer = null, queueTimer = null;
+    let badge = null, badgeTimer = null, sseLive = false;
+    const localStorage = { getItem: () => null, setItem: () => {} };
+    function log() {}
+    function setBadge() {}
+    function saveScroll() {}
+    function probe() { return Promise.resolve(); }
+    function refreshable() { return true; }
+    function parseCtx() { return { slug: 'acme', pid: 'P1' }; }
+    function fetchIssues() { return Promise.resolve(__state.rows.slice()); }
+    ${GATES}
+    ${FLOW.relevant}
+    ${FLOW.enqueue}
+    ${overrides.tick || FLOW.tick}
+    ${overrides.poll || FLOW.poll}
+    globalThis.API = {
+      poll, queueTick, enqueueRefresh,
+      setRows: (rows) => { __state.rows = rows; },
+      advance: (ms) => { __state.now += ms; },
+      flush: () => { const q = __state.timeouts.splice(0); q.forEach((t) => t.fn()); },
+      state: () => ({ lastSeenSig, lastReloadSig, pending: pendingRefresh, reloads: __state.reloads }),
+    };
+  `;
+  vm.createContext(sandbox);
+  vm.runInContext(harness, sandbox);
+  return sandbox.API;
+}
+
+const ROWS_A = [{ id: 'i1', state__name: 'Ready for AI', updated_at: 't1' }];
+const ROWS_B = [{ id: 'i1', state__name: 'AI Developing', updated_at: 't2' }];
+const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 async function main() {
   section('P0 真机字段与脚本实现一致性（源码断言）');
@@ -103,16 +163,71 @@ async function main() {
     check('未静默继续等待不丢弃', /if\s*\(!isSilent\(\)\s*\|\|\s*userIsBusy\(\)\)\s*return/.test(tick));
     check('TOCTOU 二次检查', /TOCTOU/.test(tick));
     check('冷却检查', /Date\.now\(\)\s*-\s*lastReloadAt\s*<\s*COOLDOWN_MS/.test(tick));
-    check('签名复核', /sig === lastSig/.test(tick));
+    check('签名复核用 lastReloadSig（与轮询基线隔离）', /sig === lastReloadSig/.test(tick));
+    check('复核仅跟上次刷新签名比，不跟轮询基线比', !/sig === lastSig\b/.test(tick));
+    check('真正 reload 前更新 lastReloadSig', /lastReloadSig = sig/.test(tick));
   }
   section('场景 8/9：轮询兜底与 agent 唤醒');
   {
     const poll = extract(SOURCE, 'async function poll()', 'function sseUrl()');
     check('轮询走静默闸', /isSilent\(\)/.test(poll));
-    check('轮询签名不变不触发', /sig !== lastSig/.test(poll));
+    check('轮询签名不变不触发', /sig !== lastSeenSig/.test(poll));
+    check('轮询问步到 lastSeenSig（不碰复核基线）', /lastSeenSig = sig/.test(poll));
+    check('轮询不写 lastReloadSig（证明双变量隔离）', !/lastReloadSig/.test(poll));
     check('轮询入同一待刷队列', /enqueueRefresh\('poll-change'/.test(poll));
     check('SSE 结构化 JSON 主路径', /JSON\.parse\(jsonLine\)/.test(SOURCE));
     check('changed 兼容行保留', /d === 'changed'/.test(SOURCE));
+  }
+  section('P1 端到端：轮询入队 → 复核 → 刷新（bug 修复验证）');
+  {
+    // 复现 bug 的三步：poll 发现 B、入队、poll 推进 lastSeenSig；随后复核必须仍放行
+    const f = buildFlow();
+    f.setRows(ROWS_A);
+    await f.poll();
+    check('首轮 poll 建 lastSeenSig 基线，不误入队', f.state().lastSeenSig !== null && !f.state().pending);
+    f.setRows(ROWS_B);
+    await f.poll();
+    check('数据变化 → poll 入队 pendingRefresh', !!f.state().pending);
+    check('poll 推进 lastSeenSig，不污染 lastReloadSig', f.state().lastSeenSig !== null && f.state().lastReloadSig === null);
+    f.advance(31000); // 静默满 30s
+    f.queueTick(); await settle();
+    check('复核放行：lastReloadSig 已更新（旧 bug 下被掐在此处）', f.state().lastReloadSig !== null);
+    f.flush(); // 执行去抖后的 reload 回调
+    check('真实 reload 发生一次', f.state().reloads === 1);
+  }
+  section('P1 端到端对照：旧逻辑（poll 写复核基线）必须被本测试判失败');
+  {
+    // 变异体：把 poll 里的 lastSeenSig 换回 lastReloadSig，模拟修复前的写法
+    const oldPoll = FLOW.poll.replace(/lastSeenSig/g, 'lastReloadSig');
+    const f = buildFlow({ poll: oldPoll });
+    f.setRows(ROWS_A); await f.poll();
+    f.setRows(ROWS_B); await f.poll();
+    f.advance(31000); f.queueTick(); await settle(); f.flush();
+    check('旧逻辑下 reload 为 0（证明测试能抓到该 bug）', f.state().reloads === 0);
+  }
+  section('P1 端到端：签名复核仍拦截「事件到了但数据没变」');
+  {
+    const f = buildFlow();
+    f.setRows(ROWS_A); await f.poll();
+    // 先走完一次真实刷新，让复核基线 lastReloadSig 落定（null 表示本会话尚未刷过，首次应刷）
+    f.enqueueRefresh('sse-change', { project: 'P1', entity: 'issue' });
+    f.advance(31000); f.queueTick(); await settle(); f.flush();
+    const baseline = f.state().lastReloadSig;
+    check('首次刷新成功，lastReloadSig 落定', f.state().reloads === 1 && baseline !== null);
+    // 数据没变，又来一个事件 → 复核应放弃
+    f.enqueueRefresh('sse-change', { project: 'P1', entity: 'issue' });
+    f.advance(31000); f.queueTick(); await settle(); f.flush();
+    check('数据未变 → 复核放弃，reload 仍为 1', f.state().reloads === 1);
+    check('复核放弃后 lastReloadSig 不被污染', f.state().lastReloadSig === baseline);
+  }
+  section('P1 端到端：入队 → 静默 → 复核 → 刷新 跨函数链路完整');
+  {
+    const f = buildFlow();
+    f.enqueueRefresh('sse-change', { project: 'P1', entity: 'issue' });
+    check('入队成功', !!f.state().pending);
+    f.advance(31000); f.queueTick(); await settle(); f.flush();
+    check('SSE 主路径也能走完刷新', f.state().reloads === 1);
+    check('刷新后 lastReloadSig 落定', f.state().lastReloadSig !== null);
   }
   // 接收器侧：wakeup 不受过滤影响（Python 单测已覆盖，这里断言脚本不含唤醒逻辑）
   check('脚本不含 agent 唤醒/过滤逻辑（职责分离）', !/wakeup/.test(SOURCE));
