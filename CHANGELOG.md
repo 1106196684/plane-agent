@@ -1,5 +1,15 @@
 # 变更说明
 
+## v0.10.0 · 2026-12-05 · 看板刷新三闸静默版（谁改的 + 是否静默）
+
+按方案《看板刷新：按"谁改的 + 你是否静默"精确控制》执行，静默阈值 30 秒（用户指定）。刷新必须同时满足三闸：操作者闸（非我造成）、静默闸（连续静默 30 秒）、相关性闸（当前项目），任一不满足不刷。
+
+- **P0 真机前置**：从 `webhook_logs.request_body` 抓 12 条真实 payload，确认 actor 字段实为 `activity.actor.id`（对象）与 `data.updated_by`（裸 UUID），**不是**方案原文假设的 `data.updated_by_id`；评论 created 事件 `data.updated_by` 为 None，但 `activity.actor.id` 始终有值。`data.project` 可做相关性闸。agent 账号 `ai-agent@localhost`（`d1be38a0...`）与浏览器登录用户（`e38f5ed0...`）不同，操作者闸成立。
+- **层 1 接收器**：`webhook.py` 新增 `extract_actor` / `extract_signal_fields` 单点收口；SSE 改为单帧双行（`data: {结构化 JSON}` + `data: changed` 兼容行），JSON 带 actor/event/action/entity/project；`wakeup()` 一行未动，所有事件照旧唤醒 agent。真机投递验证：POST 200，SSE 收到完整结构化帧。
+- **层 2/3 油猴脚本**：版本 0.9-three-gates。操作者闸（actor===当前用户跳过，拿不到 actor/me 保守跳过）；静默闸（监听 keydown/input/pointerdown/scroll/focusin 刷新 `lastActivityAt`，`SILENT_MS=30000`，忙则**延后不丢弃**，`MAX_PENDING_MS=5min` 兜底）；相关性闸（project 不匹配不刷）；reload 前 TOCTOU 二次检查 + 签名复核 + 5 秒刷新冷却；轮询兜底走同一静默门槛。双副本 md5 一致（`ce92863f...`），无明文 token。
+- **验证**：新增 7 项 actor/SSE 单测 + 28 项油猴三闸行为测试（`node tests/userscript_three_gates.test.js`）；`check_all` 六步全绿（91 AST / 437 单测 / 20 评测 / 9 prompt / diff 干净 / 凭据零命中）。验收记录见 `docs/看板刷新三闸验收记录.md`。
+- **未做**：浏览器真机交互（场景 1/2/3/7 需人工在带油猴的浏览器里验证）；当前 RAM 长期 3.5~3.9GB，低于 4096MB 闸门，watch 实际不执行工单，agent 完工事件无法真机触发——与本改造无关。
+
 ## v0.9.0 · 2026-12-05 · LM Studio → Ollama 迁移 P3 真机验收通过
 
 完成 P3：配置切到 Ollama 后，真实 Plane 工单跑通 webhook 唤醒、watch 领取、状态闸门、模型加载、工具调用、评论回填与 `Human Review`。LM Studio 同题对比跑成功，默认代码路由与调研路由均通过；DeepSeek 云端聊天、webhook 签名/去重、SSE `data: changed`、CLI 定向卸载与资源闸门均回归通过。

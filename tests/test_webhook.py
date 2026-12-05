@@ -16,7 +16,12 @@ from unittest import mock
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
-from plane_agent.adapter.webhook import EventDedupe, WebhookReceiver
+from plane_agent.adapter.webhook import (
+    EventDedupe,
+    WebhookReceiver,
+    extract_actor,
+    extract_signal_fields,
+)
 from plane_agent.cli import _release_token, run_watch
 
 SECRET = "test-webhook-secret"
@@ -72,6 +77,49 @@ def _post(base: str, raw: bytes, headers: dict):
             return resp.status
     except HTTPError as exc:
         return exc.code
+
+
+class ActorExtractionTests(unittest.TestCase):
+    """P0 真机确认过的字段：activity.actor / data.updated_by / data.created_by。"""
+
+    def test_activity_actor_object_wins(self):
+        payload = {
+            "event": "issue", "action": "updated",
+            "activity": {"actor": {"id": "actor-1", "first_name": "AI"}},
+            "data": {"id": "i-1", "project": "p-1", "updated_by": "fallback"},
+        }
+        self.assertEqual(extract_actor(payload), "actor-1")
+        sig = extract_signal_fields(payload)
+        self.assertEqual(sig["actor"], "actor-1")
+        self.assertEqual(sig["entity"], "i-1")
+        self.assertEqual(sig["project"], "p-1")
+        self.assertEqual(sig["action"], "updated")
+
+    def test_data_updated_by_fallback(self):
+        self.assertEqual(extract_actor({"data": {"updated_by": "u-1"}}), "u-1")
+        self.assertEqual(extract_actor({"data": {"created_by": "c-1"}}), "c-1")
+
+    def test_comment_actor_fallback(self):
+        self.assertEqual(
+            extract_actor({"data": {"comment": {"actor_id": "a-1"}}}), "a-1"
+        )
+
+    def test_missing_actor_returns_none(self):
+        self.assertIsNone(extract_actor({}))
+        self.assertIsNone(extract_actor({"data": {"updated_by": None}}))
+
+    def test_real_plane_v1_shape(self):
+        """按 webhook_logs 真实形态构造，确认不依赖 updated_by_id。"""
+        payload = {
+            "event": "issue_comment", "action": "created", "webhook_id": "w-1",
+            "activity": {"field": "comment", "actor": {"id": "d1be38a0", "first_name": "AI"}},
+            "data": {"id": "c-1", "project": "40ba822f", "updated_by": None,
+                     "created_by": "d1be38a0", "comment": {"id": "c-1"}},
+        }
+        self.assertEqual(extract_actor(payload), "d1be38a0")
+        sig = extract_signal_fields(payload)
+        self.assertEqual(sig["entity"], "c-1")
+        self.assertEqual(sig["project"], "40ba822f")
 
 
 class WebhookDedupeTests(unittest.TestCase):
@@ -257,6 +305,44 @@ class WebhookReceiverTests(unittest.TestCase):
             # 广播行在 keepalive 之前到达；最多读 3 行避免卡在 : keepalive
             lines = [resp.readline().strip() for _ in range(3)]
             self.assertIn(b"data: changed", lines)
+        self.assertEqual(len(self.wakes), 1)
+
+    def test_sse_broadcast_carries_structured_json(self):
+        """主路径 SSE 带 actor/entity/project；wakeup 不受影响。"""
+        url = f"{self.base}/events"
+        headers = {"X-SSE-Token": SSE_TOKEN, "Origin": ORIGIN}
+        payload = {
+            "event": "issue", "action": "updated",
+            "activity": {"actor": {"id": "agent-1", "first_name": "AI"}},
+            "data": {"id": "issue-1", "project": "proj-1", "updated_by": "agent-1"},
+        }
+        with urlopen(Request(url, headers=headers), timeout=10) as resp:
+            self.assertEqual(resp.readline().strip(), b": connected")
+            raw, hdrs = _signed(payload)
+            self.assertEqual(_post(self.base, raw, hdrs), 200)
+            lines = [resp.readline().strip() for _ in range(4)]
+        structured = [ln for ln in lines if ln.startswith(b"data: {")]
+        self.assertTrue(structured, f"no structured line in {lines}")
+        sig = json.loads(structured[0][len(b"data: "):])
+        self.assertEqual(sig["actor"], "agent-1")
+        self.assertEqual(sig["entity"], "issue-1")
+        self.assertEqual(sig["project"], "proj-1")
+        self.assertIn(b"data: changed", lines)
+        self.assertEqual(len(self.wakes), 1)  # 所有事件仍唤醒 agent
+
+    def test_sse_json_missing_actor_is_null(self):
+        """拿不到 actor 时广播 null，前端据此保守跳过刷新。"""
+        url = f"{self.base}/events"
+        headers = {"X-SSE-Token": SSE_TOKEN, "Origin": ORIGIN}
+        with urlopen(Request(url, headers=headers), timeout=10) as resp:
+            self.assertEqual(resp.readline().strip(), b": connected")
+            raw, hdrs = _signed({"event": "issue", "action": "updated", "data": {"id": "i"}})
+            self.assertEqual(_post(self.base, raw, hdrs), 200)
+            lines = [resp.readline().strip() for _ in range(4)]
+        structured = [ln for ln in lines if ln.startswith(b"data: {")]
+        self.assertTrue(structured, f"no structured line in {lines}")
+        sig = json.loads(structured[0][len(b"data: "):])
+        self.assertIsNone(sig["actor"])
         self.assertEqual(len(self.wakes), 1)
 
 

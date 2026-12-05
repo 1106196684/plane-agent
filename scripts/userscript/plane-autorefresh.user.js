@@ -1,8 +1,8 @@
 // ==UserScript==
-// @name         Plane 看板自动刷新（变更检测版）
+// @name         Plane 看板自动刷新（三闸静默版）
 // @namespace    local-plane-agent
-// @version      0.8-no-token-in-source
-// @description  优先用 agent webhook SSE 秒级刷新(token 走 X-SSE-Token 请求头)；断线时回退 10 秒轮询。走前端 /api 端点用 session cookie 认证
+// @version      0.9-three-gates
+// @description  只在「非我造成 + 我静默 30 秒 + 与当前项目相关」时刷新：agent webhook SSE 结构化信号 + 断线轮询兜底，都走同一套闸门，避免编辑内容被刷掉
 // @match        *://*/*
 // @run-at       document-idle
 // @grant        none
@@ -10,27 +10,29 @@
 (function () {
   'use strict';
 
-  const POLL_MS = 10000;
-  const DEBOUNCE_MS = 800;
+  // ---- 可调参数 ----
+  const POLL_MS = 25000;          // SSE 断线兜底轮询间隔（20~30s）
+  const SILENT_MS = 30000;        // 用户指定：连续静默 30 秒才算静默（主路径与轮询统一）
+  const MAX_PENDING_MS = 5 * 60_000; // 静默阈值放宽到 30s 后，待刷队列上限相应放宽到 5 分钟
+  const COOLDOWN_MS = 5000;       // 刷新冷却：刷完 5 秒内不再刷（防多事件连续刷）
+  const QUEUE_TICK_MS = 2000;     // 待刷队列检查周期
+  const DEBOUNCE_MS = 800;        // 真正的 reload 前置短去抖
   const SCROLL_KEY = 'plane-autorefresh:scroll';
+  const ME_KEY = 'plane-autorefresh:me-id';
   const SSE_FAIL_LIMIT = 3;
-  const DIAG = true; // 验证通过后改 false 关闭 console 日志
-  // SSE 端点与 token 分开配置：token 走 X-SSE-Token 请求头，不再出现在 URL 里。
-  // 两者都从 localStorage 读；token 未配置 = 纯轮询兜底模式，脚本内不放任何明文 token。
-  // 配置方法（浏览器控制台执行一次）：
+  const DIAG = true;
+
+  // SSE 端点与 token 分开配置：token 走 X-SSE-Token 头，脚本内不放任何明文 token。
+  // 浏览器控制台配置一次：
   //   localStorage.setItem('plane-autorefresh:sse-token', '<你的 SSE token>');
-  // 若改过端口/主机，另设 localStorage.setItem('plane-autorefresh:sse-url', 'http://127.0.0.1:8765/events');
+  //   localStorage.setItem('plane-autorefresh:sse-url', 'http://127.0.0.1:8765/events');
   const SSE_URL_KEY = 'plane-autorefresh:sse-url';
   const SSE_TOKEN_KEY = 'plane-autorefresh:sse-token';
   const SSE_URL_FALLBACK = 'http://127.0.0.1:8765/events';
-  // 关键：浏览器脚本必须走前端端点 /api（session cookie 认证）。
-  // /api/v1 是给外部 API token 用的，浏览器只带 cookie 访问会 401。
+  // 浏览器脚本必须走前端端点 /api（session cookie 认证），/api/v1 只认 API token。
   const API_PREFIX = '/api';
 
   let lastSig = null;
-  let pending = null;
-  let inFlight = false;
-  let skipOrderBy = false;
   let pollCount = 0;
   let badge = null;
   let badgeTimer = null;
@@ -38,6 +40,13 @@
   let sseAbort = null;
   let sseFailures = 0;
   let pollTimer = null;
+  let queueTimer = null;
+  let meId = null;
+  let meResolved = false;
+  let lastActivityAt = Date.now();
+  let pendingRefresh = null;   // { reason, project, entity, queuedAt } —— 延后不丢弃
+  let lastReloadAt = 0;
+  let sseLive = false;
 
   function log(...a) { if (DIAG) console.info('[plane-autorefresh]', ...a); }
 
@@ -72,7 +81,15 @@
     return m ? { slug: decodeURIComponent(m[1]), pid: decodeURIComponent(m[2]) } : null;
   }
 
+  // ---- 静默闸：任何用户活动都刷新时间戳；30 秒内有活动即视为忙 ----
+  function touch() { lastActivityAt = Date.now(); }
+  ['keydown', 'input', 'pointerdown', 'scroll', 'focusin'].forEach((evt) => {
+    document.addEventListener(evt, touch, true);
+  });
+  function isSilent() { return Date.now() - lastActivityAt >= SILENT_MS; }
+
   function userIsBusy() {
+    // 瞬时焦点/弹窗判断（保留原有能力）
     const el = document.activeElement;
     if (el && el !== document.body) {
       const tag = el.tagName;
@@ -82,8 +99,29 @@
       if (el.closest('[data-headlessui-state="open"]')) return true;
     }
     if (document.querySelector('[role="dialog"]:not([aria-hidden="true"])')) return true;
-    return false;
+    // 静默闸：30 秒内有任何活动即忙
+    return !isSilent();
   }
+
+  // ---- 操作者闸：异步拿当前登录用户 ID，缓存到 localStorage ----
+  async function resolveMe() {
+    if (meResolved) return meId;
+    meResolved = true;
+    try {
+      let cached = null;
+      try { cached = localStorage.getItem(ME_KEY); } catch (_) {}
+      if (cached) { meId = cached; return meId; }
+      const r = await fetch('/api/users/me/', { credentials: 'same-origin', cache: 'no-store' });
+      if (r.ok) {
+        const me = await r.json();
+        meId = me && me.id ? String(me.id) : null;
+        if (meId) { try { localStorage.setItem(ME_KEY, meId); } catch (_) {} }
+      }
+    } catch (e) { log('resolveMe error', e && e.message ? e.message : e); }
+    if (!meId) log('resolveMe failed: 操作者闸将保守跳过刷新');
+    return meId;
+  }
+  resolveMe();
 
   function saveScroll() {
     try {
@@ -116,7 +154,6 @@
     return `${prefix}/workspaces/${ctx.slug}/projects/${ctx.pid}/issues/`;
   }
 
-  // 一次性对比探测：确认 /api（前端）与 /api/v1（agent）在该登录态下的响应差异
   async function probe(ctx) {
     if (probeDone || !DIAG) return;
     probeDone = true;
@@ -133,34 +170,111 @@
   async function fetchIssues(ctx) {
     const base = issuePath(ctx, API_PREFIX);
     const opts = { credentials: 'same-origin', cache: 'no-store' };
-    const query = skipOrderBy ? '?per_page=100' : '?per_page=100&order_by=-updated_at';
+    const query = '?per_page=100&order_by=-updated_at';
     let r = await fetch(base + query, opts);
-    if (!r.ok && !skipOrderBy && (r.status === 400 || r.status === 422)) {
-      skipOrderBy = true;
-      log('order_by unsupported, degrading to plain query');
+    if (!r.ok && (r.status === 400 || r.status === 422)) {
       r = await fetch(base + '?per_page=100', opts);
     }
-    log('fetch =>', r.status, base + query);
     if (!r.ok) return null;
     return await r.json();
   }
 
-  async function triggerReload(reason) {
-    if (pending) return;
-    pending = setTimeout(() => {
-      pending = null;
-      if (document.hidden) { log('reload skipped: tab hidden'); return; }
-      if (!refreshable()) { log('reload skipped: not refreshable'); return; }
-      if (userIsBusy()) { log('reload skipped: user busy'); return; }
-      saveScroll();
-      log('reload:', reason);
-      setBadge('检测到变化，刷新中…', true);
-      location.reload();
-    }, DEBOUNCE_MS);
+  // ---- 相关性闸：SSE 带 project 时须与当前项目一致；判不出就保守跳过 ----
+  function relevantProject(projectId) {
+    if (!projectId) return false;                 // 无 project 字段 → 保守跳过
+    const ctx = parseCtx();
+    if (!ctx) return false;                        // 当前页面解析不到项目 → 跳过
+    if (String(projectId) !== String(ctx.pid)) {
+      log('相关性闸：别的项目的变动，跳过', String(projectId).slice(0, 8), '!=', ctx.pid.slice(0, 8));
+      return false;
+    }
+    return true;
   }
 
+  // ---- 操作者闸：actor 为当前用户 → 跳过；拿不到 actor/me → 保守跳过 ----
+  function actorAllowsRefresh(actor) {
+    if (!actor) { log('操作者闸：无 actor，保守跳过'); return false; }
+    if (!meId) { log('操作者闸：拿不到当前用户 ID，保守跳过'); return false; }
+    if (String(actor) === String(meId)) {
+      log('操作者闸：我自己改的，跳过');
+      return false;
+    }
+    return true;
+  }
+
+  // ---- 挂待刷队列：不立即刷，延后到静默；超时丢弃，不堆积 ----
+  function enqueueRefresh(reason, signal) {
+    const project = signal && signal.project ? String(signal.project) : null;
+    if (project && !relevantProject(project)) return;
+    if (pendingRefresh) {
+      // 已有待刷：保留最早的排队时间，只更新原因（合并为一次）
+      pendingRefresh.reason = pendingRefresh.reason + '+' + reason;
+      return;
+    }
+    pendingRefresh = { reason, project, entity: signal && signal.entity, queuedAt: Date.now() };
+    log('待刷入队', reason, '静默', isSilent());
+  }
+
+  function handleSseSignal(sig) {
+    if (!sig || typeof sig !== 'object') { log('SSE 非 JSON 帧，忽略'); return; }
+    if (!actorAllowsRefresh(sig.actor)) return;
+    enqueueRefresh('sse-change', sig);
+  }
+
+  // ---- 队列检查：静默满 30s + !busy + 可见 + 冷却结束 → 刷一次 ----
+  function queueTick() {
+    if (!pendingRefresh) return;
+    const age = Date.now() - pendingRefresh.queuedAt;
+    if (age > MAX_PENDING_MS) {
+      log('待刷超时丢弃', Math.round(age / 1000), 's');
+      pendingRefresh = null;
+      return;
+    }
+    if (!isSilent() || userIsBusy()) return;      // 用户还在操作 → 继续等待，不丢弃
+    if (document.hidden) return;
+    if (Date.now() - lastReloadAt < COOLDOWN_MS) return;
+    if (!refreshable()) { pendingRefresh = null; return; }
+
+    const ctx = parseCtx();
+    if (!ctx) { pendingRefresh = null; return; }
+    const job = pendingRefresh;
+    pendingRefresh = null;
+
+    // TOCTOU 二次检查：真正 reload 前再查一次静默与焦点
+    if (!isSilent() || userIsBusy() || document.hidden) {
+      log('TOCTOU：刷新瞬间用户又开始操作，取消刷新');
+      return;
+    }
+    // 二次核对签名：事件到了但数据其实没变 → 不刷
+    fetchIssues(ctx).then((rows) => {
+      if (!rows) { log('签名复核：拿不到数据，放弃刷新'); return; }
+      const list = Array.isArray(rows) ? rows : (rows.results || []);
+      const sig = list.map(x => `${x.id}:${x.state__name || x.state || ''}:${x.updated_at || ''}`).join('|');
+      if (lastSig !== null && sig === lastSig) {
+        log('签名复核：数据未变，放弃刷新');
+        return;
+      }
+      lastSig = sig;
+      setTimeout(() => {
+        // 三次检查（去抖后）
+        if (!isSilent() || userIsBusy() || document.hidden) {
+          log('去抖后用户恢复操作，取消刷新');
+          return;
+        }
+        lastReloadAt = Date.now();
+        saveScroll();
+        log('reload:', job.reason);
+        setBadge('检测到变化，刷新中…', true);
+        location.reload();
+      }, DEBOUNCE_MS);
+    }).catch((e) => log('签名复核异常', e && e.message ? e.message : e));
+  }
+  queueTimer = setInterval(queueTick, QUEUE_TICK_MS);
+
+  // ---- 轮询兜底：拿不到 actor，只用静默闸 + 相关性闸；签名不变不刷 ----
+  let pollInFlight = false;
   async function poll() {
-    if (inFlight) return;
+    if (pollInFlight) return;
     if (!refreshable()) {
       if (pollCount % 6 === 0) log('poll skipped: path not refreshable', location.pathname);
       pollCount++;
@@ -168,71 +282,59 @@
     }
     const ctx = parseCtx();
     if (!ctx) {
-      log('poll skipped: cannot parse project ctx from', location.pathname);
-      setBadge('AR: 路径不匹配，解析不到项目ID', false);
+      log('poll skipped: cannot parse project ctx');
       pollCount++;
       return;
     }
-    inFlight = true;
+    pollInFlight = true;
     try {
       await probe(ctx);
       const rows = await fetchIssues(ctx);
-      if (!rows) {
-        setBadge('AR: /api 仍 401 — 检查是否登录了 Plane', false);
-        log('poll: no data (401/403/network)');
-        return;
-      }
+      if (!rows) { log('poll: no data'); return; }
       const list = Array.isArray(rows) ? rows : (rows.results || []);
-      // /api 端点不返回顶层 state 字段（旧 /api/v1 才有），改用 state__name 优先；
-      // updated_at 在任何状态/字段变化都会更新，是签名主力。
       const sig = list.map(x => `${x.id}:${x.state__name || x.state || ''}:${x.updated_at || ''}`).join('|');
-      if (pollCount % 6 === 0) {
-        log('poll ok: rows=', list.length, 'sig=', sig.slice(0, 80) + (sig.length > 80 ? '…' : ''),
-            'lastSig=', lastSig === null ? 'null(baseline)' : 'set');
-      }
       setBadge(`AR ✓ ${list.length} 项 · ${lastSig === null ? '基线' : '监测中'}`, true);
-      if (lastSig !== null && sig !== lastSig) triggerReload('data-changed');
+      if (lastSig !== null && sig !== lastSig) {
+        // 轮询路径无 actor，用「静默闸 + 相关性闸 + 数据变化」入队，走同一队列
+        if (!isSilent() || userIsBusy()) {
+          log('poll: 数据变了但用户未静默，入队等待');
+        }
+        enqueueRefresh('poll-change', { project: ctx.pid, entity: null });
+      }
       lastSig = sig;
     } catch (e) {
       setBadge('AR: 请求异常 — 看 console', false);
       log('poll error:', e && e.message ? e.message : e);
     } finally {
-      inFlight = false;
+      pollInFlight = false;
       pollCount++;
     }
   }
 
   function sseUrl() {
-    try {
-      return localStorage.getItem(SSE_URL_KEY) || SSE_URL_FALLBACK || '';
-    } catch (_) { return SSE_URL_FALLBACK || ''; }
+    try { return localStorage.getItem(SSE_URL_KEY) || SSE_URL_FALLBACK || ''; }
+    catch (_) { return SSE_URL_FALLBACK || ''; }
   }
-
   function sseToken() {
-    try {
-      return localStorage.getItem(SSE_TOKEN_KEY) || '';
-    } catch (_) { return ''; }
+    try { return localStorage.getItem(SSE_TOKEN_KEY) || ''; }
+    catch (_) { return ''; }
   }
-
   function startPolling() {
     if (pollTimer) return;
     pollTimer = setInterval(poll, POLL_MS);
     log('polling fallback started', POLL_MS, 'ms');
   }
-
   function stopPolling() {
     if (!pollTimer) return;
     clearInterval(pollTimer);
     pollTimer = null;
     log('polling fallback stopped (SSE active)');
   }
-
   function scheduleReconnect() {
     setTimeout(() => { if (!sseAbort) connectSSE(); }, 30000);
   }
 
-  // EventSource 不能自定义请求头，改用 fetch + ReadableStream 手动解析 SSE 帧。
-  // token 放在 X-SSE-Token 头里，URL 保持干净。
+  // EventSource 不支持自定义头，改 fetch + ReadableStream 手动解析 SSE 帧。
   async function connectSSE() {
     const url = sseUrl();
     const token = sseToken();
@@ -241,10 +343,8 @@
     sseAbort = abort;
     try {
       const resp = await fetch(url, {
-        method: 'GET',
-        headers: { 'X-SSE-Token': token },
-        signal: abort.signal,
-        cache: 'no-store',
+        method: 'GET', headers: { 'X-SSE-Token': token },
+        signal: abort.signal, cache: 'no-store',
       });
       if (!resp.ok) throw new Error('HTTP ' + resp.status);
       if (!resp.body) throw new Error('no stream body');
@@ -252,6 +352,7 @@
       if (sseFailures > 0) flashBadge('AR ✓ SSE 已恢复', 3000);
       sseFailures = 0;
       stopPolling();
+      sseLive = true;
       log('SSE connected', url);
 
       const reader = resp.body.getReader();
@@ -261,7 +362,6 @@
         const { done, value } = await reader.read();
         if (done) break;
         buf += decoder.decode(value, { stream: true });
-        // SSE 以空行分帧；按 \n\n 切（兼容 \r\n\r\n）
         buf = buf.replace(/\r\n/g, '\n');
         let cut;
         while ((cut = buf.indexOf('\n\n')) !== -1) {
@@ -270,32 +370,40 @@
           const dataLines = frame.split('\n')
             .filter((line) => line.startsWith('data:'))
             .map((line) => line.slice(5).trimStart());
+          // 主路径：结构化 JSON 帧（接收器同时带 changed 兼容行）
+          const jsonLine = dataLines.find((d) => d.startsWith('{'));
+          if (jsonLine) {
+            try { handleSseSignal(JSON.parse(jsonLine)); }
+            catch (e) { log('SSE JSON 解析失败，保守跳过', e && e.message ? e.message : e); }
+            continue;
+          }
+          // 兼容：老接收器只发 changed，无 actor → 操作者闸会保守跳过
           if (dataLines.some((d) => d === 'changed')) {
-            log('SSE event: changed');
-            triggerReload('sse-change');
+            log('SSE 兼容 changed 帧（无 actor，将保守跳过）');
+            handleSseSignal(null);
           }
         }
       }
       throw new Error('stream closed');
     } catch (e) {
-      if (abort.signal.aborted) return;  // 主动断开，不计失败
+      if (abort.signal.aborted) return;
       sseFailures++;
-      log('SSE error', sseFailures, '/', SSE_FAIL_LIMIT,
-          e && e.message ? e.message : e);
+      sseLive = false;
+      log('SSE error', sseFailures, '/', SSE_FAIL_LIMIT, e && e.message ? e.message : e);
       sseAbort = null;
       if (sseFailures >= SSE_FAIL_LIMIT) {
         setBadge('AR: SSE 断线，回退轮询', false);
         startPolling();
         scheduleReconnect();
       } else {
-        // 前几次失败快速重试（服务端可能还没起来）
         setTimeout(() => { if (!sseAbort) connectSSE(); }, 3000);
       }
     }
   }
 
-  log('started', location.href, '| SSE first, poll fallback', POLL_MS / 1000, 's', '| prefix', API_PREFIX);
-  flashBadge('AR v0.8 脚本已注入', 4000);
+  log('started', location.href, '| three gates: actor + silent(30s) + relevant',
+      '| SSE first, poll fallback', POLL_MS / 1000, 's');
+  flashBadge('AR v0.9 三闸静默脚本已注入', 4000);
   connectSSE();
   poll();
 })();

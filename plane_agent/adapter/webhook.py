@@ -4,7 +4,8 @@
 - 标准库 ThreadingHTTPServer，零第三方依赖；
 - /webhook 只做验签 + event_id 去重 + 发令牌，立即 200，绝不在 HTTP 线程跑 LLM；
 - 去重连接与 StateStore 完全隔离（独立文件 + 独立连接 + 自有锁 + WAL + TTL）；
-- /events 是 SSE 长连接，token + Origin 双重校验，只广播「有变化」信号，不带业务数据；
+- /events 是 SSE 长连接，token + Origin 双重校验，广播结构化 JSON（actor/entity/project）
+  + 兼容行 changed；只透传判定字段，不带工单正文；过滤全在前端脚本；
 - /healthz 无保护，供存活探测。
 
 签名口径：X-Plane-Signature = raw body 的 HMAC-SHA256 裸 hex（无前缀、无时间戳）。
@@ -49,6 +50,70 @@ def _origin_of(url: str) -> str:
     if p.scheme and p.netloc:
         return f"{p.scheme}://{p.netloc}"
     return ""
+
+
+def _id_of(value: object) -> str | None:
+    """从裸 UUID 或 {'id': ...} 对象里取 ID；取不到返回 None。"""
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    if isinstance(value, dict):
+        inner = value.get("id")
+        if isinstance(inner, str) and inner.strip():
+            return inner.strip()
+    return None
+
+
+def extract_actor(payload: dict) -> str | None:
+    """从 webhook payload 提取「谁改的」，一处收口。
+
+    Plane v1.5.1 真实 payload 实测（2026-12-05，取 webhook_logs.request_body）：
+    - 顶层 activity.actor = {'id': ..., 'first_name': ...} —— 所有事件都有，最可靠；
+    - data.updated_by = 裸 UUID（评论 created 事件里可能为 None）；
+    - data.created_by = 裸 UUID（创建类事件的发起者）。
+    方案原文写的 data.updated_by_id / data.comment.actor_id 在这版里不存在，
+    但保留为兼容分支，供将来 Plane 升级后使用。
+
+    取不到返回 None——前端据此保守跳过刷新，绝不「拿不到就刷」。
+    """
+    if not isinstance(payload, dict):
+        return None
+    activity = payload.get("activity")
+    if isinstance(activity, dict):
+        found = _id_of(activity.get("actor"))
+        if found:
+            return found
+    data = payload.get("data")
+    if isinstance(data, dict):
+        for key in ("updated_by", "created_by", "updated_by_id", "created_by_id", "actor_id"):
+            found = _id_of(data.get(key))
+            if found:
+                return found
+        comment = data.get("comment")
+        if isinstance(comment, dict):
+            for key in ("actor_id", "actor", "updated_by", "created_by"):
+                found = _id_of(comment.get(key))
+                if found:
+                    return found
+    return None
+
+
+def extract_signal_fields(payload: dict) -> dict:
+    """从 payload 提取 SSE 结构化字段：actor / entity / project / action。
+
+    与 extract_actor 一样单点收口；entity 取工单 ID，project 取项目 UUID。
+    取不到的字段返回 None，前端按「无法判断 → 保守跳过」处理。
+    """
+    out = {"actor": None, "event": None, "action": None, "entity": None, "project": None}
+    if not isinstance(payload, dict):
+        return out
+    out["event"] = str(payload.get("event") or "") or None
+    out["action"] = str(payload.get("action") or "") or None
+    out["actor"] = extract_actor(payload)
+    data = payload.get("data")
+    if isinstance(data, dict):
+        out["entity"] = _id_of(data.get("id"))
+        out["project"] = _id_of(data.get("project"))
+    return out
 
 
 def dedupe_key(payload: dict) -> str:
@@ -161,21 +226,33 @@ class WebhookReceiver:
             return False
         return True
 
-    def on_verified_event(self, *, event_id: str, event: str) -> None:
-        """验签并判重成功后调用：发令牌 + 广播 SSE，均为非阻塞。"""
+    def on_verified_event(self, *, event_id: str, event: str, payload: dict | None = None) -> None:
+        """验签并判重成功后调用：发令牌 + 广播 SSE，均为非阻塞。
+
+        两个消费者严格解耦：
+        - wakeup：所有事件照旧唤醒 agent，绝不过滤（否则 agent 变瞎）；
+        - SSE：广播结构化 JSON（actor/entity/project）+ 兼容行 changed。
+          过滤逻辑全在前端脚本，接收器只负责如实透传字段。
+        """
         try:
             self.wakeup()
         except Exception as exc:  # noqa: BLE001
             self.log.error("唤醒回调失败: %s", exc)
-        signal = queue.Queue(maxsize=1)
+        signal = extract_signal_fields(payload or {})
+        if not signal.get("event"):
+            signal["event"] = event or None
+        body = json.dumps(signal, ensure_ascii=False, separators=(",", ":"))
         with self._subscribers_lock:
             subscribers = list(self._subscribers)
         for sub in subscribers:
             try:
-                sub.put_nowait(signal)
+                sub.put_nowait(body)
             except queue.Full:
                 pass  # 慢订阅者不阻塞 webhook 线程
-        self.log.info("webhook 事件 %s (%s) 已分发", event or "unknown", event_id[:16])
+        self.log.info(
+            "webhook 事件 %s (%s) 已分发 actor=%s project=%s",
+            event or "unknown", event_id[:16], signal.get("actor"), signal.get("project"),
+        )
 
     # ---- 生命周期 ----
 
@@ -275,7 +352,7 @@ class WebhookReceiver:
                     return
                 event = str(payload.get("event") or "")
                 if is_new:
-                    receiver.on_verified_event(event_id=key, event=event)
+                    receiver.on_verified_event(event_id=key, event=event, payload=payload)
                 else:
                     receiver.log.info("webhook 事件 %s 重复投递，忽略", key[:16])
                 self._send_json(200, {"ok": True})
@@ -322,10 +399,15 @@ class WebhookReceiver:
                     self.wfile.flush()
                     while True:
                         try:
-                            sub.get(timeout=SSE_KEEPALIVE_SECONDS)
-                            self.wfile.write(b"data: changed\n\n")
+                            body = sub.get(timeout=SSE_KEEPALIVE_SECONDS)
                         except queue.Empty:
                             self.wfile.write(b": keepalive\n\n")
+                        else:
+                            # 单帧双行：主路径结构化 JSON（actor/event/action/entity/project）
+                            # 供前端执行三闸；changed 兼容行让老脚本仍按原逻辑刷新。
+                            self.wfile.write(
+                                ("data: " + str(body) + "\ndata: changed\n\n").encode("utf-8")
+                            )
                         self.wfile.flush()
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     pass
