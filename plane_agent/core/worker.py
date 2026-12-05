@@ -24,6 +24,8 @@ from ..adapter.plane import PlaneClient, PlaneError
 from ..executors import get_executor
 from ..executors.base import ExecutionContext
 from ..models import gateway
+from ..models.gateway import get_gateway
+from ..models.gateway_common import local_provider
 from . import notify, resources, router
 from .conclusion import (
     DEFAULT_SHORT_NEXT as _DEFAULT_SHORT_NEXT,
@@ -115,7 +117,7 @@ def readable_error(exc: Exception) -> str:
     text = str(exc)
     low = text.casefold()
     if "连不上" in text or "connection" in low:
-        return "本地模型服务（LM Studio）连不上，可能没启动或刚重启。"
+        return "本地模型服务连不上，可能没启动或刚重启。"
     if "http 4" in low or "http 5" in low:
         return "调用模型服务时出错了，服务可能还没就绪。"
     if "timeout" in low or "timed out" in low:
@@ -188,6 +190,7 @@ class Worker:
         self.cfg = cfg
         self.plane = plane
         self.store = store
+        self.gateway = get_gateway(cfg)
         self.agent_cfg = cfg.get("agent", {})
         self.bot_id = cfg["plane"]["agent_user_id"]
         self._label_cache: dict[str, dict[str, str]] = {}
@@ -425,7 +428,7 @@ class Worker:
         不含 URL、token 等敏感字段。返回 gateway.ensure_model 原值，
         各调用方原有的失败处理语义（warning / 跳过 / 仍尝试）保持不变。
         """
-        ok = gateway.ensure_model(self.cfg, model)
+        ok = self.gateway.ensure_model(self.cfg, model)
         self.store.log_event(
             "model_load" if ok else "model_load_failed",
             issue_id=issue_id,
@@ -580,6 +583,7 @@ class Worker:
             data = providers.chat(
                 base, api_key, model, messages,
                 max_tokens=budget, temperature=0.1, enable_thinking=False,
+                provider=local_provider(self.cfg),
             )
             revised = str(
                 (data.get("choices", [{}])[0].get("message", {}).get("content") or "")
@@ -1578,7 +1582,7 @@ class Worker:
         # 资源紧张时主动释放 agent 模型，给游戏/高内存任务让路。
         lm = self.cfg.get("local_model", {})
         if lm.get("idle_unload", {}).get("unload_on_busy", True):
-            unloaded = gateway.unload_agent_models(self.cfg)
+            unloaded = self.gateway.unload_agent_models(self.cfg)
             if unloaded:
                 self.store.log_event(
                     "model_unload",
@@ -1597,11 +1601,11 @@ class Worker:
             or has_work
         ):
             return
-        if not gateway.is_local_endpoint(str(self.cfg.get("llm", {}).get("base_url", ""))):
+        if not self.gateway.local_endpoint(self.cfg):
             return
         # NET-5：没有本地 agent 模型就无需卸载（云端 run 的模型不进本地集合）。
         # 避免云端 run 期间空转卸载事件，也确保不触碰云端 provider。
-        if not gateway.agent_model_ids(self.cfg):
+        if not self.gateway.model_ids(self.cfg):
             return
         last = self.store.last_llm_activity_at()
         if last is None:
@@ -1609,7 +1613,7 @@ class Worker:
         idle_seconds = int(idle.get("idle_seconds", 300))
         if time.time() - last < idle_seconds:
             return
-        unloaded = gateway.unload_agent_models(self.cfg)
+        unloaded = self.gateway.unload_agent_models(self.cfg)
         if unloaded:
             self.store.log_event(
                 "model_unload",

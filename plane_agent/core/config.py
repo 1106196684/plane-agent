@@ -140,6 +140,7 @@ def _default_cfg() -> dict:
         },
         "local_model": {
             "enabled": True,
+            "provider": "lmstudio",  # lmstudio | ollama；切换只改这里和 llm.base_url/api_key
             "lms_bin": "",
             # MAX-1：16384 真机加载验证通过（权重 4.17 GiB，8GB 卡可加载）。
             "context_length": 16384,

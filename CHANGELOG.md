@@ -1,5 +1,25 @@
 # 变更说明
 
+## v0.9.0 · 2026-12-05 · LM Studio → Ollama 迁移 P3 真机验收通过
+
+完成 P3：配置切到 Ollama 后，真实 Plane 工单跑通 webhook 唤醒、watch 领取、状态闸门、模型加载、工具调用、评论回填与 `Human Review`。LM Studio 同题对比跑成功，默认代码路由与调研路由均通过；DeepSeek 云端聊天、webhook 签名/去重、SSE `data: changed`、CLI 定向卸载与资源闸门均回归通过。
+
+- **模型别名统一收口**：Ollama `/v1/models` 返回 `model:latest`，配置使用裸名时 doctor 误报不可用；新增 `normalize_model_id` / `same_model_id`，doctor 与网关共用，避免逐处补丁。
+- **最终配置**：`local_model.provider=ollama`、`llm.base_url=http://127.0.0.1:11434/v1`、默认 `coder7b-local`、调研路由 `hauhaucs-local`。回滚备份见 `state/p3-backups/config.json.before-ollama-20261205-123233`。
+- **验证**：`check_all` 六步全绿（91 AST / 430 单测 / 20 评测 / 9 prompt / diff 干净 / 凭据零命中）；真机证据见 `docs/P3-Ollama真机双跑验收记录.md`。
+- 本轮未 commit、未 push。
+
+## v0.9.0-alpha · 2026-12-05 · LM Studio → Ollama 迁移（P0 前置 + P1 抽象 + P2 实现）
+
+按资料库《plane-agent：LM Studio → Ollama 迁移方案》执行 P0~P2；P3 双跑真机验收未做，`config.json` 未切换 provider，当前行为仍是 LM Studio。
+
+- **P0 前置实测通过**：两个 GGUF 已导入 Ollama（`coder7b-local` / `hauhaucs-local`），`ollama show` 均声明 `tools`；两模型在 `/v1/chat/completions` 上跑通真实两轮工具调用，`reasoning_effort:"none"` 无 reasoning 泄漏。coder 7B 的 GGUF 模板是恒等模板，首次导入无法解析 `tool_calls`，改为显式 ChatML + 工具模板后通过。用户级环境变量 `OLLAMA_MAX_LOADED_MODELS=1`、`OLLAMA_NUM_PARALLEL=1` 已写入并回读，重启 Ollama 后生效。详见 `docs/P0-Ollama迁移前置实测记录.md`。
+- **P1 统一收口**：新增 `models/gateway_base.py`（`ModelGateway` ABC）；原 `models/gateway.py` 逻辑原样迁入 `models/gateway_lms.py`；`gateway.py` 退化为工厂 `get_gateway(cfg)` + 共享判定；`worker` / `cli` 改为只依赖网关实例，错误文案去厂商绑定。默认 provider 仍是 `lmstudio`，行为零变化。
+- **P2 Ollama 实现**：新增 `models/gateway_ollama.py`，生命周期走原生 `/api/ps` + `/api/chat keep_alive`，聊天仍走 `providers.py` 的 OpenAI 兼容端点；`providers.chat` 对 ollama 把 `enable_thinking:false` 翻译为 `reasoning_effort:"none"`，DeepSeek 与 LM Studio 分支不变；`local_model.provider` / `ollama_base_url` 进入配置模板。
+- **新增 `unload_all(cfg)` 到网关接口**：CLI `unload --all --yes` 原有语义必须保留；Ollama 实现按 `/api/ps` 全量卸载，LMS 实现仍走 `lms unload --all`。
+- **验证**：新增 14 项 Ollama 网关/工厂单测 + 1 项思考开关翻译测试；`check_all` 六步全绿（91 AST / 427 单测 / 20 评测 / 9 prompt / diff 干净 / 凭据零命中）。
+- **回滚**：保持 `local_model.provider: lmstudio` 与 `llm.base_url: ...:1234/v1` 即为改造前行为；Ollama 导入的模型文件未删除。
+
 ## 部署修复记录 · 2026-12-05 · Plane webhook SSRF 白名单从未生效（真机发现）
 
 **真机验收推翻了此前的部署结论**：`webhook_logs` 表 182 条历史投递全部返回 `400`，响应体 `Webhook URL rejected: Access to private/internal networks is not allowed`——这是 **Plane 自己的 SSRF 防护**拒绝，不是我们的接收器。也就是说，此前 watch.log 里的 `issue` 事件是容器内手动 POST 的自造 payload，**真实 webhook 一条都没到过接收器**。

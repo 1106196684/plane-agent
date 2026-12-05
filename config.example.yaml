@@ -136,14 +136,23 @@ llm:
 providers:
   deepseek_api_key: ""       # 留空走 DEEPSEEK_API_KEY 环境变量
 
-# ---- 本地模型加载（LM Studio 专用，其它 provider 忽略）----
+# ---- 本地模型加载生命周期（lmstudio | ollama）----
+# 聊天始终走 llm.base_url 的 OpenAI 兼容端点；provider 只决定加载/卸载/观测走哪套 API。
+# 切 Ollama：llm.base_url=http://127.0.0.1:11434/v1，api_key=ollama，
+#          local_model.provider=ollama，模型名改成 ollama list 里的 ID（如 coder7b-local）。
 local_model:
   enabled: true
-  lms_bin: ""            # 留空自动探测 %USERPROFILE%/.lmstudio/bin/lms.exe
+  provider: "lmstudio"   # lmstudio | ollama；未知值回退 lmstudio 并告警
+  lms_bin: ""            # 仅 lmstudio 使用；留空自动探测 %USERPROFILE%/.lmstudio/bin/lms.exe
+  # 仅 ollama 使用；留空 = 从 llm.base_url 去掉 /v1 推导
+  ollama_base_url: ""
+  # 8GB 显存建议在 Ollama 服务级设置（用户环境变量，重启 Ollama 生效）：
+  #   OLLAMA_MAX_LOADED_MODELS=1  OLLAMA_NUM_PARALLEL=1
+  # num_ctx 在 Modelfile 里固化为 16384，改配置不会实时生效。
   # MAX-1：16384 真机加载验证通过（权重 4.17 GiB，8GB 卡余量充足）
   context_length: 16384
   parallel: 1
-  ttl_seconds: 900       # LM Studio 侧 inactive TTL 兜底；worker 主动卸载看 idle_unload
+  ttl_seconds: 900       # Ollama keep_alive / LM Studio --ttl 共用；worker 主动卸载看 idle_unload
   gpu: "max"
   # 加载目标模型前是否卸载全部已加载模型。默认 false = 只卸载 agent 自己加载的，
   # 用户手动加载的其他模型不受影响；true = 旧的全量卸载语义（8GB 单模型保底）。

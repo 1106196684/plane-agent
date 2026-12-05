@@ -16,6 +16,7 @@ import logging
 import re
 
 from ..models import providers
+from ..models.gateway_common import local_provider
 from . import guard as input_guard
 from ..core.text import issue_to_text
 from . import router
@@ -168,6 +169,7 @@ def triage_issue(
             temperature=0.1,
             timeout=180,
             enable_thinking=False,
+            provider=local_provider(cfg),
         )
         content = (data["choices"][0]["message"].get("content") or "").strip()
     except Exception as exc:  # noqa: BLE001

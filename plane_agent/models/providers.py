@@ -43,10 +43,10 @@ def chat(
 ) -> dict:
     """调用 /chat/completions，返回原始响应 dict（含 choices / finish_reason）。
 
-    NET-2：思考开关按 provider 翻译。DeepSeek 不认 `enable_thinking`、默认开思考且
-    effort=high，故雲端端点改用 `thinking:{type:disabled/enabled}`；本地/LM Studio
-    及其它 OpenAI 兼容端点保持原 `enable_thinking:false`，确保 A4 本地路径零退化。
-    provider 缺省/未知一律按本地处理。
+    思考开关按 provider 翻译：
+    - deepseek → `thinking:{type:disabled/enabled}`（NET-2）
+    - ollama   → `reasoning_effort:"none"`（兼容端点忽略 enable_thinking）
+    - lmstudio / 缺省 / 未知 → 原 `enable_thinking:false`，A4 本地路径零退化
     """
     payload: dict = {
         "model": model,
@@ -54,9 +54,14 @@ def chat(
         "max_tokens": max_tokens,
         "messages": messages,
     }
-    if (provider or "").strip().casefold() == "deepseek":
+    provider_name = (provider or "").strip().casefold()
+    if provider_name == "deepseek":
         # DeepSeek 思考模式：显式关/开，不塞 enable_thinking（不认且会污染请求）。
         payload["thinking"] = {"type": "enabled" if enable_thinking else "disabled"}
+    elif provider_name == "ollama":
+        # Ollama OpenAI 兼容端点忽略 enable_thinking；关思考要发 reasoning_effort。
+        if enable_thinking is False:
+            payload["reasoning_effort"] = "none"
     elif enable_thinking is False:
         # 本地 Qwen3 等混合思考模型：关闭思考，避免 token 全烧在 reasoning。
         payload["enable_thinking"] = False

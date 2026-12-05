@@ -58,7 +58,13 @@ def make_worker(cfg=None, plane=None, store=None):
     cfg.setdefault("plane", {})["agent_user_id"] = "bot-1"
     plane = plane or _FakePlane()
     store = store or StateStore(Path(tempfile.mkdtemp()) / "agent.db")
-    return Worker(cfg, plane, store), plane, store
+    worker = Worker(cfg, plane, store)
+    worker.gateway = MagicMock()
+    worker.gateway.ensure_model.return_value = True
+    worker.gateway.model_ids.return_value = ["m1"]
+    worker.gateway.local_endpoint.return_value = True
+    worker.gateway.unload_agent_models.return_value = []
+    return worker, plane, store
 
 
 class TestWorkerGate(unittest.TestCase):
@@ -96,7 +102,7 @@ class TestWorkerGate(unittest.TestCase):
         cfg = _default_cfg()
         worker, plane, store = make_worker(cfg)
         with patch("plane_agent.core.worker.resources.take_snapshot") as snap, \
-             patch("plane_agent.core.worker.gateway.unload_agent_models", return_value=["m1"]):
+             patch.object(worker.gateway, "unload_agent_models", return_value=["m1"]):
             snap.return_value = MagicMock(
                 ram_free_mb=12345, ram_total_mb=32768,
                 vram_free_mb=100, vram_total_mb=8192,
@@ -138,7 +144,7 @@ class TestIdleUnload(unittest.TestCase):
         # 把时间推到 2 秒后
         import time as _time
         with patch("plane_agent.core.worker.time.time", return_value=_time.time() + 10):
-            with patch("plane_agent.core.worker.gateway.unload_agent_models", return_value=["m1"]) as unload:
+            with patch.object(worker.gateway, "unload_agent_models", return_value=["m1"]) as unload:
                 worker._maybe_idle_unload(has_work=False)
                 unload.assert_called_once()
         events = store.events()
@@ -150,14 +156,14 @@ class TestIdleUnload(unittest.TestCase):
         cfg = _default_cfg()
         worker, _, store = make_worker(cfg)
         store.mark_llm_activity()
-        with patch("plane_agent.core.worker.gateway.unload_agent_models") as unload:
+        with patch.object(worker.gateway, "unload_agent_models") as unload:
             worker._maybe_idle_unload(has_work=True)
             unload.assert_not_called()
 
     def test_no_unload_without_llm_activity(self):
         cfg = _default_cfg()
         worker, _, store = make_worker(cfg)
-        with patch("plane_agent.core.worker.gateway.unload_agent_models") as unload:
+        with patch.object(worker.gateway, "unload_agent_models") as unload:
             worker._maybe_idle_unload(has_work=False)
             unload.assert_not_called()
 
@@ -166,7 +172,7 @@ class TestIdleUnload(unittest.TestCase):
         cfg["llm"]["base_url"] = "https://api.example.com/v1"
         worker, _, store = make_worker(cfg)
         store.mark_llm_activity()
-        with patch("plane_agent.core.worker.gateway.unload_agent_models") as unload:
+        with patch.object(worker.gateway, "unload_agent_models") as unload:
             worker._maybe_idle_unload(has_work=False)
             unload.assert_not_called()
 
@@ -181,7 +187,7 @@ class TestLLMPaths(unittest.TestCase):
         project = {"id": "p1", "identifier": "P"}
         with patch("plane_agent.core.worker.router.resolve_context", return_value=ctx), \
              patch("plane_agent.core.worker.get_executor") as get_exec, \
-             patch("plane_agent.core.worker.gateway.ensure_model", return_value=True), \
+             patch.object(worker.gateway, "ensure_model", return_value=True), \
              patch.object(store, "mark_llm_activity") as mark:
             # 只要确认 mark 在 executor 前被调用即可，执行细节用异常短路。
             get_exec.return_value.run.side_effect = RuntimeError("stop")
@@ -200,7 +206,7 @@ class TestLLMPaths(unittest.TestCase):
         }
         plane.comments = MagicMock(return_value=[comment])
         store.set_reply("i1", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z")
-        with patch("plane_agent.core.worker.gateway.ensure_model", return_value=True) as ensure, \
+        with patch.object(worker.gateway, "ensure_model", return_value=True) as ensure, \
              patch("plane_agent.models.providers.chat", return_value={"choices": [{"message": {"content": "好"}}]}), \
              patch.object(store, "mark_llm_activity") as mark:
             worker.reply_to_comments({"id": "p1", "identifier": "P"}, {"id": "i1", "name": "x"})
@@ -216,7 +222,7 @@ class TestLLMPaths(unittest.TestCase):
         }
         plane.comments = MagicMock(return_value=[comment])
         store.set_reply("i1", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z")
-        with patch("plane_agent.core.worker.gateway.ensure_model", return_value=False), \
+        with patch.object(worker.gateway, "ensure_model", return_value=False), \
              patch("plane_agent.models.providers.chat") as chat:
             self.assertFalse(worker.reply_to_comments(
                 {"id": "p1", "identifier": "P"}, {"id": "i1", "name": "x"}
@@ -227,7 +233,7 @@ class TestLLMPaths(unittest.TestCase):
     def test_triage_calls_ensure_model(self):
         cfg = _default_cfg()
         worker, plane, store = make_worker(cfg)
-        with patch("plane_agent.core.worker.gateway.ensure_model", return_value=True) as ensure, \
+        with patch.object(worker.gateway, "ensure_model", return_value=True) as ensure, \
              patch("plane_agent.core.triage.triage_issue", return_value={
                  "ok": True, "obj": {}, "reason": "", "duplicate_seq": None,
                  "label_ids": [], "missing_info": [],

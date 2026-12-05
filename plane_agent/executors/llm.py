@@ -11,6 +11,7 @@ from ..core import guard as input_guard
 from ..core.text import issue_to_text
 from ..core.verifier import extract_source_urls
 from ..models import providers
+from ..models.gateway_common import local_provider
 from ..tools import registry as tool_registry
 from .base import ExecutionContext, Executor
 
@@ -90,7 +91,7 @@ class LLMExecutor(Executor):
         # NET-1：路由级端点覆盖（空 = 用全局）。provider 随调用下传，用于思考开关翻译。
         base = (ctx.base_url or llm_cfg.get("base_url", "http://127.0.0.1:1234/v1")).rstrip("/")
         api_key = ctx.api_key or llm_cfg.get("api_key", "lm-studio")
-        provider = ctx.provider or ""
+        provider = ctx.provider or local_provider(cfg)
         model = ctx.model or llm_cfg.get("default_model", "qwen2.5-coder-7b-instruct")
         budget = ctx.max_tokens or int(llm_cfg.get("max_tokens", 1600))
         temperature = ctx.temperature if ctx.temperature is not None else float(llm_cfg.get("temperature", 0.3))

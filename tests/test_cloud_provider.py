@@ -14,7 +14,7 @@ from unittest.mock import patch
 from plane_agent.core import router
 from plane_agent.core.config import _apply_env, _default_cfg
 from plane_agent.executors.base import ExecutionContext
-from plane_agent.models import gateway, providers
+from plane_agent.models import gateway, gateway_lms, providers
 from plane_agent.tools import web_search
 
 
@@ -53,6 +53,12 @@ class TestThinkingTranslation(unittest.TestCase):
     def test_unknown_provider_defaults_local(self):
         p = self._payload_of("other-cloud", False)
         self.assertIs(p["enable_thinking"], False)
+        self.assertNotIn("thinking", p)
+
+    def test_ollama_uses_reasoning_effort(self):
+        p = self._payload_of("ollama", False)
+        self.assertEqual(p["reasoning_effort"], "none")
+        self.assertNotIn("enable_thinking", p)
         self.assertNotIn("thinking", p)
 
 
@@ -194,15 +200,15 @@ class TestCloudModelLifecycle(unittest.TestCase):
             "labels": ["调研"], "model": "deepseek-flash",
             "provider": "deepseek", "base_url": "https://api.deepseek.com",
         }]
-        with patch("plane_agent.models.gateway.find_lms") as find:
-            self.assertTrue(gateway.ensure_model(cfg, "deepseek-flash"))
+        with patch("plane_agent.models.gateway_lms.find_lms") as find:
+            self.assertTrue(gateway_lms.ensure_model(cfg, "deepseek-flash"))
             find.assert_not_called()
 
     def test_local_model_still_loads(self):
         cfg = _default_cfg()
-        with patch("plane_agent.models.gateway.find_lms", return_value=None):
+        with patch("plane_agent.models.gateway_lms.find_lms", return_value=None):
             # 无 lms 时 ensure_model 走「未找到 lms」分支返回 True，不报错。
-            self.assertTrue(gateway.ensure_model(cfg, "qwen2.5-coder-7b-instruct"))
+            self.assertTrue(gateway_lms.ensure_model(cfg, "qwen2.5-coder-7b-instruct"))
 
 
 class TestEnvAndDoctor(unittest.TestCase):

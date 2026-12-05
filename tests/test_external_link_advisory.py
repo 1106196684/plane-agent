@@ -119,8 +119,9 @@ def _run(case_input: dict, *, agent_overrides: dict | None = None,
     }
     cfg["agent"].update(agent_overrides or {})
     worker = Worker(cfg, plane, store)  # type: ignore[arg-type]
-    with mock.patch("plane_agent.core.worker.get_executor", return_value=executor), \
-         mock.patch("plane_agent.core.worker.gateway.ensure_model", return_value=True):
+    worker.gateway = mock.MagicMock()
+    worker.gateway.ensure_model.return_value = True
+    with mock.patch("plane_agent.core.worker.get_executor", return_value=executor):
         worker.handle_issue(PROJECT, issue, STATES)
         worker.flush_outbox()
 

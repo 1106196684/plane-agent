@@ -13,6 +13,17 @@ from plane_agent.core.config import _default_cfg
 from plane_agent.core.state import StateStore
 
 
+class TestProbeLLMModelAliases(unittest.TestCase):
+    def test_ollama_latest_alias_counts_as_available(self):
+        cfg = _default_cfg()
+        cfg["llm"]["base_url"] = "http://127.0.0.1:11434/v1"
+        cfg["llm"]["default_model"] = "coder7b-local"
+        with patch("plane_agent.cli.providers.list_models", return_value=["coder7b-local:latest"]):
+            result = cli._probe_llm(cfg)
+        self.assertTrue(result["reachable"])
+        self.assertTrue(result["model_available"])
+
+
 class TestDoctorResources(unittest.TestCase):
     def test_doctor_includes_resources_block(self):
         cfg = _default_cfg()
@@ -23,11 +34,13 @@ class TestDoctorResources(unittest.TestCase):
         self.addCleanup(lambda: Path(d).exists() and None)  # 目录由 tearDown 兜底，不强制删
         store = StateStore(Path(d) / "agent.db")
         self.addCleanup(store.close)
+        gw = MagicMock()
+        gw.loaded_agent_models.return_value = ["m1"]
         with patch("plane_agent.cli._data_dir", return_value=Path(d)), \
              patch("plane_agent.cli.PlaneClient") as Plane, \
              patch("plane_agent.cli.resources.take_snapshot") as snap, \
              patch("plane_agent.cli.resources.evaluate_gate") as gate, \
-             patch("plane_agent.cli.gateway.loaded_agent_models", return_value=["m1"]), \
+             patch("plane_agent.cli.get_gateway", return_value=gw), \
              patch("plane_agent.cli._probe_llm", return_value={"reachable": True}), \
              patch("plane_agent.cli.StateStore", return_value=store):
             Plane.return_value.me.return_value = {}
@@ -56,26 +69,27 @@ class TestUnloadCommand(unittest.TestCase):
         self.cfg = _default_cfg()
 
     def test_default_unloads_agent_models_only(self):
-        with patch("plane_agent.cli.gateway.find_lms", return_value=Path("lms")), \
-             patch("plane_agent.cli.gateway.unload_agent_models", return_value=["m1"]) as targeted, \
-             patch("plane_agent.cli.gateway.unload_all") as full:
+        gw = MagicMock()
+        gw.unload_agent_models.return_value = ["m1"]
+        with patch("plane_agent.cli.get_gateway", return_value=gw):
             cli.main(["--config", "nonexistent.yaml", "unload"])
             # load_config 读不到文件会用默认值，能走到 unload
-            targeted.assert_called_once()
-            full.assert_not_called()
+            gw.unload_agent_models.assert_called_once()
+            gw.unload_all.assert_not_called()
 
     def test_all_requires_yes(self):
-        with patch("plane_agent.cli.gateway.find_lms", return_value=Path("lms")), \
-             patch("plane_agent.cli.gateway.unload_all") as full:
+        gw = MagicMock()
+        with patch("plane_agent.cli.get_gateway", return_value=gw):
             with self.assertRaises(SystemExit):
                 cli.main(["unload", "--all"])
-            full.assert_not_called()
+            gw.unload_all.assert_not_called()
 
     def test_all_with_yes_calls_full_unload(self):
-        with patch("plane_agent.cli.gateway.find_lms", return_value=Path("lms")), \
-             patch("plane_agent.cli.gateway.unload_all") as full:
+        gw = MagicMock()
+        gw.unload_all.return_value = []
+        with patch("plane_agent.cli.get_gateway", return_value=gw):
             cli.main(["unload", "--all", "--yes"])
-            full.assert_called_once()
+            gw.unload_all.assert_called_once()
 
 
 class TestTraceResourceEvents(unittest.TestCase):

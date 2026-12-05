@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from plane_agent.core.config import _default_cfg
-from plane_agent.models import gateway as G
+from plane_agent.models import gateway_lms as G
 
 
 def ok(out: str = "") -> subprocess.CompletedProcess:
@@ -65,8 +65,8 @@ class TestUnloadAgentModels(unittest.TestCase):
         self.cfg["agent"]["triage_model"] = "model-b"
         self.cfg["local_model"]["lms_bin"] = "lms"
 
-    @patch("plane_agent.models.gateway.find_lms", return_value=Path("lms"))
-    @patch("plane_agent.models.gateway._lms_run")
+    @patch("plane_agent.models.gateway_lms.find_lms", return_value=Path("lms"))
+    @patch("plane_agent.models.gateway_lms._lms_run")
     def test_only_unloads_agent_models(self, run, _find):
         def side(lms, args, timeout=600):
             if args == ["ps"]:
@@ -80,8 +80,8 @@ class TestUnloadAgentModels(unittest.TestCase):
         self.assertEqual(unload_calls, [["unload", "model-a"], ["unload", "model-b"]])
         self.assertFalse(any("--all" in c.args[1] for c in run.call_args_list))
 
-    @patch("plane_agent.models.gateway.find_lms", return_value=Path("lms"))
-    @patch("plane_agent.models.gateway._lms_run")
+    @patch("plane_agent.models.gateway_lms.find_lms", return_value=Path("lms"))
+    @patch("plane_agent.models.gateway_lms._lms_run")
     def test_keep_skips_target(self, run, _find):
         def side(lms, args, timeout=600):
             if args == ["ps"]:
@@ -92,8 +92,8 @@ class TestUnloadAgentModels(unittest.TestCase):
         unloaded = G.unload_agent_models(self.cfg, keep="model-a")
         self.assertEqual(unloaded, ["model-b"])
 
-    @patch("plane_agent.models.gateway.find_lms", return_value=Path("lms"))
-    @patch("plane_agent.models.gateway._lms_run")
+    @patch("plane_agent.models.gateway_lms.find_lms", return_value=Path("lms"))
+    @patch("plane_agent.models.gateway_lms._lms_run")
     def test_partial_match_recorded(self, run, _find):
         self.cfg["llm"]["default_model"] = "qwen3-8b"
 
@@ -105,23 +105,23 @@ class TestUnloadAgentModels(unittest.TestCase):
         run.side_effect = side
         self.assertEqual(G.unload_agent_models(self.cfg), ["org/qwen3-8b-GGUF"])
 
-    @patch("plane_agent.models.gateway.find_lms", return_value=Path("lms"))
-    @patch("plane_agent.models.gateway._lms_run", side_effect=OSError("no lms"))
+    @patch("plane_agent.models.gateway_lms.find_lms", return_value=Path("lms"))
+    @patch("plane_agent.models.gateway_lms._lms_run", side_effect=OSError("no lms"))
     def test_ps_failure_is_noop_no_unload_all(self, _run, _find):
         self.assertEqual(G.unload_agent_models(self.cfg), [])
         # 若发生 fallback 会调用 --all；上面 side_effect 会抛，返回 [] 说明没有第二次尝试。
 
-    @patch("plane_agent.models.gateway.find_lms", return_value=Path("lms"))
-    @patch("plane_agent.models.gateway._lms_run", return_value=fail())
+    @patch("plane_agent.models.gateway_lms.find_lms", return_value=Path("lms"))
+    @patch("plane_agent.models.gateway_lms._lms_run", return_value=fail())
     def test_ps_nonzero_is_noop(self, _run, _find):
         self.assertEqual(G.unload_agent_models(self.cfg), [])
 
-    @patch("plane_agent.models.gateway.find_lms", return_value=None)
+    @patch("plane_agent.models.gateway_lms.find_lms", return_value=None)
     def test_no_lms_is_noop(self, _find):
         self.assertEqual(G.unload_agent_models(self.cfg), [])
 
-    @patch("plane_agent.models.gateway.find_lms", return_value=Path("lms"))
-    @patch("plane_agent.models.gateway._lms_run")
+    @patch("plane_agent.models.gateway_lms.find_lms", return_value=Path("lms"))
+    @patch("plane_agent.models.gateway_lms._lms_run")
     def test_disabled_local_model_is_noop(self, run, _find):
         self.cfg["local_model"]["enabled"] = False
         self.assertEqual(G.unload_agent_models(self.cfg), [])
@@ -133,38 +133,38 @@ class TestEnsureModelSwitch(unittest.TestCase):
         self.cfg = _default_cfg()
         self.cfg["local_model"]["lms_bin"] = "lms"
 
-    @patch("plane_agent.models.gateway.find_lms", return_value=Path("lms"))
-    @patch("plane_agent.models.gateway.model_loaded", return_value=False)
-    @patch("plane_agent.models.gateway.unload_agent_models", return_value=[])
-    @patch("plane_agent.models.gateway.unload_all")
-    @patch("plane_agent.models.gateway._lms_run", return_value=ok())
+    @patch("plane_agent.models.gateway_lms.find_lms", return_value=Path("lms"))
+    @patch("plane_agent.models.gateway_lms.model_loaded", return_value=False)
+    @patch("plane_agent.models.gateway_lms.unload_agent_models", return_value=[])
+    @patch("plane_agent.models.gateway_lms.unload_all")
+    @patch("plane_agent.models.gateway_lms._lms_run", return_value=ok())
     def test_default_does_not_call_unload_all(self, _run, unload_all, unload_agent, _loaded, _find):
         self.assertTrue(G.ensure_model(self.cfg, "model-a"))
         unload_all.assert_not_called()
         unload_agent.assert_called_once_with(self.cfg, keep="model-a")
 
-    @patch("plane_agent.models.gateway.find_lms", return_value=Path("lms"))
-    @patch("plane_agent.models.gateway.model_loaded", return_value=False)
-    @patch("plane_agent.models.gateway.unload_all")
-    @patch("plane_agent.models.gateway._lms_run", return_value=ok())
+    @patch("plane_agent.models.gateway_lms.find_lms", return_value=Path("lms"))
+    @patch("plane_agent.models.gateway_lms.model_loaded", return_value=False)
+    @patch("plane_agent.models.gateway_lms.unload_all")
+    @patch("plane_agent.models.gateway_lms._lms_run", return_value=ok())
     def test_switch_true_keeps_legacy_unload_all(self, _run, unload_all, _loaded, _find):
         self.cfg["local_model"]["unload_others_before_load"] = True
         self.assertTrue(G.ensure_model(self.cfg, "model-a"))
         unload_all.assert_called_once_with(Path("lms"))
 
-    @patch("plane_agent.models.gateway.find_lms", return_value=Path("lms"))
-    @patch("plane_agent.models.gateway.model_loaded", return_value=True)
-    @patch("plane_agent.models.gateway.unload_all")
-    @patch("plane_agent.models.gateway.unload_agent_models")
+    @patch("plane_agent.models.gateway_lms.find_lms", return_value=Path("lms"))
+    @patch("plane_agent.models.gateway_lms.model_loaded", return_value=True)
+    @patch("plane_agent.models.gateway_lms.unload_all")
+    @patch("plane_agent.models.gateway_lms.unload_agent_models")
     def test_already_loaded_skips_unload(self, unload_agent, unload_all, _loaded, _find):
         self.assertTrue(G.ensure_model(self.cfg, "model-a"))
         unload_all.assert_not_called()
         unload_agent.assert_not_called()
 
-    @patch("plane_agent.models.gateway.find_lms", return_value=Path("lms"))
-    @patch("plane_agent.models.gateway.model_loaded", return_value=False)
-    @patch("plane_agent.models.gateway.unload_agent_models", return_value=[])
-    @patch("plane_agent.models.gateway._lms_run", return_value=fail())
+    @patch("plane_agent.models.gateway_lms.find_lms", return_value=Path("lms"))
+    @patch("plane_agent.models.gateway_lms.model_loaded", return_value=False)
+    @patch("plane_agent.models.gateway_lms.unload_agent_models", return_value=[])
+    @patch("plane_agent.models.gateway_lms._lms_run", return_value=fail())
     def test_load_failure_returns_false(self, _run, _unload, _loaded, _find):
         self.assertFalse(G.ensure_model(self.cfg, "model-a"))
 

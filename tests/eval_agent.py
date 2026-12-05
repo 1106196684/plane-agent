@@ -133,15 +133,14 @@ def make_worker(plane: EvalPlane, store: StateStore, executor: FakeExecutor) -> 
     worker = Worker(cfg, plane, store)  # type: ignore[arg-type]
     worker._patcher = mock.patch("plane_agent.core.worker.get_executor", return_value=executor)
     worker._patcher.start()
-    # 屏蔽模型网关的网络调用
-    worker._gw_patcher = mock.patch("plane_agent.core.worker.gateway.ensure_model", return_value=True)
-    worker._gw_patcher.start()
+    # 屏蔽模型网关的网络调用（实例级 gateway，避免触碰任何 provider）
+    worker.gateway = mock.MagicMock()
+    worker.gateway.ensure_model.return_value = True
     return worker
 
 
 def stop_patchers(worker: Worker) -> None:
     worker._patcher.stop()
-    worker._gw_patcher.stop()
 
 
 def _event_stage(event: dict) -> str:

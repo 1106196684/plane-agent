@@ -21,10 +21,11 @@ class TestEnsureModelEvents(unittest.TestCase):
         self.worker = Worker.__new__(Worker)
         self.worker.cfg = _default_cfg()
         self.worker.store = MagicMock()
+        self.worker.gateway = MagicMock()
 
     def test_success_writes_model_load(self):
         model = "qwen2.5-coder-7b-instruct"
-        with patch("plane_agent.core.worker.gateway.ensure_model", return_value=True) as ensure:
+        with patch.object(self.worker.gateway, "ensure_model", return_value=True) as ensure:
             ok = self.worker._ensure_model("reply", model, "issue-1")
         self.assertTrue(ok)
         ensure.assert_called_once_with(self.worker.cfg, model)
@@ -35,7 +36,7 @@ class TestEnsureModelEvents(unittest.TestCase):
         )
 
     def test_failure_writes_model_load_failed(self):
-        with patch("plane_agent.core.worker.gateway.ensure_model", return_value=False):
+        with patch.object(self.worker.gateway, "ensure_model", return_value=False):
             ok = self.worker._ensure_model("triage", "m2", "issue-2")
         self.assertFalse(ok)
         self.worker.store.log_event.assert_called_once_with(
@@ -45,7 +46,7 @@ class TestEnsureModelEvents(unittest.TestCase):
         )
 
     def test_payload_has_no_credentials(self):
-        with patch("plane_agent.core.worker.gateway.ensure_model", return_value=True):
+        with patch.object(self.worker.gateway, "ensure_model", return_value=True):
             self.worker._ensure_model("handle", "m3", "issue-3")
         payload = self.worker.store.log_event.call_args.kwargs["payload"]
         self.assertEqual(set(payload), {"path", "model"})

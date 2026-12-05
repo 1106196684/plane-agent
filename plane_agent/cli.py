@@ -20,6 +20,7 @@ from .core.state import StateStore
 from .core.worker import Worker
 from .executors import available as available_executors
 from .models import gateway, providers
+from .models.gateway import get_gateway
 
 
 def _setup_logging() -> None:
@@ -56,7 +57,7 @@ def _probe_llm(cfg: dict, *, base_url: str | None = None, api_key: str | None = 
             "base_url": base,
             "models": names,
             "configured_model": wanted,
-            "model_available": wanted in names,
+            "model_available": any(gateway.same_model_id(wanted, name) for name in names),
         }
     except Exception as exc:  # noqa: BLE001
         return {"reachable": False, "base_url": base, "error": str(exc)[:200]}
@@ -201,7 +202,7 @@ def doctor(cfg: dict) -> None:
                 "reason": snapshot.reason,
             },
             "gate": {"allowed": decision.allowed, "reason": decision.reason},
-            "loaded_agent_models": gateway.loaded_agent_models(cfg),
+            "loaded_agent_models": get_gateway(cfg).loaded_agent_models(cfg),
         },
         "projects": rows,
     }
@@ -317,16 +318,14 @@ def main(argv: list[str] | None = None) -> None:
         return
 
     if args.mode == "unload":
-        lms = gateway.find_lms(cfg)
-        if lms is None:
-            sys.exit("未找到 lms，无法卸载")
+        gw = get_gateway(cfg)
         if args.unload_all:
             if not args.yes:
                 sys.exit("全量卸载需要显式 --all --yes；仅卸载 agent 模型请不带参数")
-            gateway.unload_all(lms)
-            print("已卸载全部已加载模型")
+            unloaded = gw.unload_all(cfg)
+            print(json.dumps({"unloaded": unloaded}, ensure_ascii=False))
         else:
-            unloaded = gateway.unload_agent_models(cfg)
+            unloaded = gw.unload_agent_models(cfg)
             print(json.dumps({"unloaded": unloaded}, ensure_ascii=False))
         return
 
