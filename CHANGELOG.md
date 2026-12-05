@@ -1,5 +1,15 @@
 # 变更说明
 
+## v0.8.3-alpha · 2026-12-05 · 代码层验收整改：脚本去明文 token + 纳入版本控制
+
+基线 HEAD `06dd5c3`。按代码层验收意见 §7 两项非阻断建议整改。
+
+- **§7.1 去明文 token**：油猴脚本升 0.8-no-token-in-source，删除硬编码的 `SSE_TOKEN_FALLBACK`。token 现在**只从** `localStorage['plane-autorefresh:sse-token']` 读，脚本内无任何明文 token；未配置则走纯轮询兜底。配置方法写在脚本头部注释（浏览器控制台 `localStorage.setItem(...)`）。
+  - 更正 v0.8.2 记录措辞：当时写「token 拆到 localStorage（占位符兜底）」，占位符实为明文 token，与「token 不入脚本源码」矛盾；本版已彻底移除。
+- **§7.2 纳入版本控制**：油猴脚本从工作目录 `C:/Users/11061/WorkBuddy/2026-11-30-13-52-22/` 复制进仓库 `scripts/userscript/plane-autorefresh.user.js`，SSE 客户端载体从此可追溯、可回滚。工作目录副本与仓库副本内容一致。
+- **验证**：`node --check` 脚本语法通过；仓库副本凭据扫描零命中；`check_all` 六步门禁无回归。
+- **部署提醒**：删除 fallback 后，已在用 SSE 的浏览器需**手动执行一次** localStorage 写入（脚本头部注释有命令），否则 SSE 不启用、退回 10 秒轮询。工作目录的 `.bak-v07` 备份仍含旧明文 token，仅本地留存不入库。
+
 ## v0.8.2-alpha · 2026-12-04 · SSE token 改走请求头（WH-4 安全加固）
 
 基线 HEAD `583db9e`。把 SSE 鉴权 token 从 URL query 迁到 `X-SSE-Token` 请求头，避免 token 残留在浏览器历史、代理日志与脚本配置里。
