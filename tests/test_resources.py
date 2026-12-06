@@ -36,13 +36,17 @@ class TestGateDecision(unittest.TestCase):
         self.assertFalse(decision.allowed)
         self.assertEqual(decision.reason, "ram_low")
 
-    def test_vram_low_rejects(self):
-        cfg = gate_cfg(min_free_ram_mb=4096, min_free_vram_mb=2048, require_free_seconds=0)
+    def test_vram_low_no_longer_rejects_at_gate(self):
+        """GATE-2a：VRAM 判定已移出 evaluate_gate，改在 _ensure_model 加载前。"""
+        cfg = gate_cfg(min_free_ram_mb=4096, min_free_vram_mb=5120, require_free_seconds=0)
         decision, _ = R.evaluate_gate(
             snap(vram_free=1000), cfg, state=R.GateState(), now=100.0
         )
-        self.assertFalse(decision.allowed)
-        self.assertEqual(decision.reason, "vram_low")
+        self.assertTrue(decision.allowed)  # 闸门只管 RAM，显存不足不在此拦
+        # 同一快照在加载前判据必须拒绝（判据收口在 vram_can_load）。
+        can, threshold = R.vram_can_load(cfg, 1000, True)
+        self.assertFalse(can)
+        self.assertEqual(threshold, 5120)
 
     def test_vram_sample_failure_ram_only(self):
         cfg = gate_cfg(min_free_ram_mb=4096, require_free_seconds=0)
@@ -50,7 +54,10 @@ class TestGateDecision(unittest.TestCase):
             snap(ram_free=8192, vram_ok=False), cfg, state=R.GateState(), now=100.0
         )
         self.assertTrue(decision.allowed)
-        self.assertIn("vram_unavailable_ram_only", decision.reason)
+        self.assertIn("vram_unavailable", decision.reason)
+        # 采样失败时加载前判据 fail-open。
+        can, _ = R.vram_can_load(cfg, None, False)
+        self.assertTrue(can)
 
     def test_vram_sample_failure_but_ram_low_still_rejects(self):
         cfg = gate_cfg(min_free_ram_mb=4096, require_free_seconds=0)

@@ -10,7 +10,7 @@ from unittest.mock import MagicMock, patch
 from plane_agent.adapter.plane import PlaneClient
 from plane_agent.core.config import _default_cfg
 from plane_agent.core.state import StateStore
-from plane_agent.core.worker import Worker
+from plane_agent.core.worker import ModelDeferred, Worker
 
 
 class _FakePlane:
@@ -51,6 +51,14 @@ class _FakePlane:
 
     def me(self):
         return {}
+
+
+def _patch_vram_free(mb=6144):
+    """GATE-2a：测试不依赖真机显存，统一 mock 为充足余量。"""
+    return patch(
+        "plane_agent.core.worker.resources.sample_vram",
+        return_value=(mb, 8192, True),
+    )
 
 
 def make_worker(cfg=None, plane=None, store=None):
@@ -99,26 +107,27 @@ class TestWorkerGate(unittest.TestCase):
             idle.assert_not_called()
 
     def test_gate_denied_writes_resource_defer_event(self):
+        """GATE-2a/2b：gate 只判 RAM；vram_low 由加载前判据处理，不在此产生。"""
         cfg = _default_cfg()
         worker, plane, store = make_worker(cfg)
         with patch("plane_agent.core.worker.resources.take_snapshot") as snap, \
              patch.object(worker.gateway, "unload_agent_models", return_value=["m1"]):
             snap.return_value = MagicMock(
-                ram_free_mb=12345, ram_total_mb=32768,
+                ram_free_mb=100, ram_total_mb=32768,
                 vram_free_mb=100, vram_total_mb=8192,
+                available_ram=True, available_vram=True,
             )
-            # 用真实判定：VRAM 100 < 2048 → vram_low
             allowed = worker._resource_gate_allows()
             self.assertFalse(allowed)
         events = store.events()
         defer = [e for e in events if e["kind"] == "resource_defer"]
         self.assertTrue(defer)
         payload = defer[-1]["payload"]
-        self.assertIn("vram_low", payload)
-        self.assertIn("12345", payload)
+        self.assertIn("ram_low", payload)
+        self.assertIn("100", payload)
+        # GATE-2b：ram_low 不卸载模型（卸载不省内存）。
         unload = [e for e in events if e["kind"] == "model_unload"]
-        self.assertTrue(unload)
-        self.assertIn("busy", unload[-1]["payload"])
+        self.assertFalse(unload)
 
     def test_gate_allowed_clears_deferred(self):
         cfg = _default_cfg()
@@ -185,7 +194,8 @@ class TestLLMPaths(unittest.TestCase):
         ctx = ExecutionContext(model="m", prompt_template="default")
         issue = {"id": "i1", "name": "x", "description_stripped": "这是一条足够长的工单描述，用于测试活动打点", "sequence_id": "1"}
         project = {"id": "p1", "identifier": "P"}
-        with patch("plane_agent.core.worker.router.resolve_context", return_value=ctx), \
+        with _patch_vram_free(), \
+             patch("plane_agent.core.worker.router.resolve_context", return_value=ctx), \
              patch("plane_agent.core.worker.get_executor") as get_exec, \
              patch.object(worker.gateway, "ensure_model", return_value=True), \
              patch.object(store, "mark_llm_activity") as mark:
@@ -206,7 +216,8 @@ class TestLLMPaths(unittest.TestCase):
         }
         plane.comments = MagicMock(return_value=[comment])
         store.set_reply("i1", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z")
-        with patch.object(worker.gateway, "ensure_model", return_value=True) as ensure, \
+        with _patch_vram_free(), \
+             patch.object(worker.gateway, "ensure_model", return_value=True) as ensure, \
              patch("plane_agent.models.providers.chat", return_value={"choices": [{"message": {"content": "好"}}]}), \
              patch.object(store, "mark_llm_activity") as mark:
             worker.reply_to_comments({"id": "p1", "identifier": "P"}, {"id": "i1", "name": "x"})
@@ -222,7 +233,8 @@ class TestLLMPaths(unittest.TestCase):
         }
         plane.comments = MagicMock(return_value=[comment])
         store.set_reply("i1", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z")
-        with patch.object(worker.gateway, "ensure_model", return_value=False), \
+        with _patch_vram_free(), \
+             patch.object(worker.gateway, "ensure_model", return_value=False), \
              patch("plane_agent.models.providers.chat") as chat:
             self.assertFalse(worker.reply_to_comments(
                 {"id": "p1", "identifier": "P"}, {"id": "i1", "name": "x"}
@@ -233,7 +245,8 @@ class TestLLMPaths(unittest.TestCase):
     def test_triage_calls_ensure_model(self):
         cfg = _default_cfg()
         worker, plane, store = make_worker(cfg)
-        with patch.object(worker.gateway, "ensure_model", return_value=True) as ensure, \
+        with _patch_vram_free(), \
+             patch.object(worker.gateway, "ensure_model", return_value=True) as ensure, \
              patch("plane_agent.core.triage.triage_issue", return_value={
                  "ok": True, "obj": {}, "reason": "", "duplicate_seq": None,
                  "label_ids": [], "missing_info": [],
@@ -242,6 +255,160 @@ class TestLLMPaths(unittest.TestCase):
             worker.run_triage({"id": "p1"}, {"id": "i1", "name": "x"}, [])
             ensure.assert_called_once()
             mark.assert_called_once()
+
+
+class TestGATE2aVramBeforeLoad(unittest.TestCase):
+    """GATE-2a：VRAM 判据在加载前，后置 ≠ 加载失败，四处调用点统一。"""
+
+    def test_vram_below_threshold_defers_without_loading(self):
+        worker, plane, store = make_worker()
+        with patch("plane_agent.core.worker.resources.sample_vram", return_value=(4096, 8192, True)), \
+             patch.object(worker.gateway, "ensure_model") as ensure:
+            with self.assertRaises(ModelDeferred) as ctx:
+                worker._ensure_model("handle", "local-model", "i1")
+            ensure.assert_not_called()  # 显存不够就不加载
+        self.assertEqual(ctx.exception.vram_free_mb, 4096)
+        self.assertEqual(ctx.exception.required_mb, 5120)
+        events = store.events()
+        self.assertTrue(any(e["kind"] == "model_deferred_vram" for e in events))
+        self.assertFalse(any(e["kind"] == "model_load_failed" for e in events))
+
+    def test_vram_at_threshold_loads(self):
+        worker, _, _ = make_worker()
+        with patch("plane_agent.core.worker.resources.sample_vram", return_value=(5120, 8192, True)), \
+             patch.object(worker.gateway, "ensure_model", return_value=True) as ensure:
+            self.assertTrue(worker._ensure_model("handle", "local-model", "i1"))
+            ensure.assert_called_once()
+
+    def test_user_example_4g_left_defers(self):
+        """用户例：剩 4G、权重 3.6G，加上下文不够 → 后置。"""
+        worker, _, _ = make_worker()
+        with patch("plane_agent.core.worker.resources.sample_vram", return_value=(4096, 8192, True)), \
+             patch.object(worker.gateway, "ensure_model") as ensure:
+            with self.assertRaises(ModelDeferred):
+                worker._ensure_model("handle", "local-model", "i1")
+            ensure.assert_not_called()
+
+    def test_cloud_model_skips_vram_check(self):
+        cfg = _default_cfg()
+        cfg["routes"] = [{
+            "labels": ["cloud"], "provider": "deepseek",
+            "base_url": "https://api.deepseek.com", "model": "deepseek-flash",
+        }]
+        worker, _, _ = make_worker(cfg)
+        with patch("plane_agent.core.worker.resources.sample_vram", return_value=(1, 8192, True)) as sample, \
+             patch.object(worker.gateway, "ensure_model", return_value=True) as ensure:
+            self.assertTrue(worker._ensure_model("handle", "deepseek-flash", "i1"))
+            sample.assert_not_called()  # 云端模型不采样本地显存
+            ensure.assert_called_once()
+
+    def test_deferred_does_not_reset_idle_timer(self):
+        worker, _, store = make_worker()
+        store.mark_llm_activity()
+        before = store.last_llm_activity_at()
+        with patch("plane_agent.core.worker.resources.sample_vram", return_value=(4096, 8192, True)):
+            with self.assertRaises(ModelDeferred):
+                worker._ensure_model("handle", "local-model", "i1")
+        self.assertEqual(store.last_llm_activity_at(), before)
+
+    def test_preflight_defers_before_any_plane_write(self):
+        """整轮撤销：handle_issue 入口在写进度评论/状态之前就后置。"""
+        worker, plane, store = make_worker()
+        issue = {"id": "i1", "name": "x", "description": "d", "sequence_id": "1"}
+        with patch("plane_agent.core.worker.resources.sample_vram", return_value=(1000, 8192, True)):
+            with self.assertRaises(ModelDeferred):
+                worker.handle_issue({"id": "p1", "identifier": "P"}, issue, [])
+        self.assertEqual(plane.patched, [])
+        self.assertEqual(plane.comments_added, [])
+
+    def test_vram_sample_failure_fails_open(self):
+        worker, _, _ = make_worker()
+        with patch("plane_agent.core.worker.resources.sample_vram", return_value=(None, None, False)), \
+             patch.object(worker.gateway, "ensure_model", return_value=True):
+            self.assertTrue(worker._ensure_model("handle", "local-model", "i1"))
+
+    def test_mutant_vram_check_moved_to_gate_would_fail(self):
+        """变异体对照：把判据放回 evaluate_gate，本用例必须失败。"""
+        cfg = _default_cfg()
+        cfg["agent"]["resource_gate"]["require_free_seconds"] = 0
+        decision, _ = __import__("plane_agent.core.resources", fromlist=["evaluate_gate"]).evaluate_gate(
+            __import__("plane_agent.core.resources", fromlist=["ResourceSnapshot"]).ResourceSnapshot(
+                ram_free_mb=8192, ram_total_mb=16384, vram_free_mb=4096, vram_total_mb=8192,
+                available_ram=True, available_vram=True,
+            ),
+            cfg, state=__import__("plane_agent.core.resources", fromlist=["GateState"]).GateState(), now=0.0,
+        )
+        self.assertTrue(decision.allowed)  # 新语义：gate 不再拦 VRAM
+        # 变异体若把 vram_can_load 改成恒 True，下一行会失败：
+        can, required = __import__("plane_agent.core.resources", fromlist=["vram_can_load"]).vram_can_load(
+            cfg, 4096, True
+        )
+        self.assertFalse(can)
+
+
+class TestGATE2bUnloadByReason(unittest.TestCase):
+    def test_vram_low_unloads(self):
+        cfg = _default_cfg()
+        worker, _, store = make_worker(cfg)
+        with patch("plane_agent.core.worker.resources.take_snapshot") as snap, \
+             patch.object(worker.gateway, "unload_agent_models", return_value=["m1"]) as unload:
+            snap.return_value = MagicMock(
+                ram_free_mb=8192, ram_total_mb=16384, vram_free_mb=100,
+                vram_total_mb=8192, available_ram=True, available_vram=True,
+            )
+            # vram_low 已移出 evaluate_gate，直接调 resources 判据构造事件不成立；
+            # 这里验证「reason=vram_low 时卸载」的收口分支仍存在且生效。
+            from plane_agent.core.resources import GateDecision
+            decision = GateDecision(False, "vram_low", snap.return_value)
+            # 复现 _resource_gate_allows 的卸载分支（单一收口已按 reason 区分）。
+            from plane_agent.core.resources import GateState
+            with patch("plane_agent.core.worker.resources.evaluate_gate", return_value=(decision, GateState())):
+                worker._resource_gate_allows()
+                unload.assert_called_once()
+
+    def test_ram_low_does_not_unload(self):
+        cfg = _default_cfg()
+        worker, _, store = make_worker(cfg)
+        with patch("plane_agent.core.worker.resources.take_snapshot") as snap, \
+             patch.object(worker.gateway, "unload_agent_models") as unload:
+            snap.return_value = MagicMock(
+                ram_free_mb=100, ram_total_mb=16384, vram_free_mb=6144,
+                vram_total_mb=8192, available_ram=True, available_vram=True,
+            )
+            worker._resource_gate_allows()
+            unload.assert_not_called()
+
+    def test_idle_seconds_default_is_60(self):
+        from plane_agent.core.config import get_idle_unload
+        self.assertEqual(get_idle_unload(_default_cfg())["idle_seconds"], 60)
+
+
+class TestGATE3AuthState(unittest.TestCase):
+    def test_auth_failure_is_distinct_state(self):
+        import urllib.error
+        from plane_agent.core import health
+
+        cfg = {"plane": {"base_url": "http://127.0.0.1:1", "api_token": "x"}}
+        with patch("urllib.request.urlopen", side_effect=urllib.error.HTTPError(
+            "u", 401, "Unauthorized", {}, None
+        )):
+            state, _ = health.probe_health(cfg)
+        self.assertEqual(state, "Plane 鉴权失败")
+
+    def test_health_uses_api_token_not_api_key(self):
+        """变异体对照：把 health.py 键名改回 api_key，本用例必须失败。"""
+        import urllib.error
+        from plane_agent.core import health
+
+        captured = {}
+        def fake_urlopen(req, timeout):
+            captured["auth"] = req.headers.get("Authorization")
+            return MagicMock(__enter__=MagicMock(), __exit__=MagicMock())
+        cfg = {"plane": {"base_url": "http://x", "api_token": "tok-abc"}, "llm": {}, "agent": {}}
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen), \
+             patch("plane_agent.core.health.resources.sample_ram", return_value=(8000, 16000, True)):
+            health.probe_health(cfg)
+        self.assertEqual(captured["auth"], "Bearer tok-abc")
 
 
 if __name__ == "__main__":

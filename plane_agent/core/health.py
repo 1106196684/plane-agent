@@ -4,6 +4,7 @@
 - 空闲待命：一切就绪、当前无工单
 - RAM 不足：可用 RAM 低于闸门阈值
 - 模型不可达：LLM 端点连不上 / 默认模型不在列
+- Plane 鉴权失败：Plane API 可达但 token 无效（GATE-3，与「不可达」分开）
 - Plane 不可达：Plane API 连不上
 - 云端密钥缺失：仅当默认模型走云端时检查
 
@@ -16,22 +17,30 @@ import time
 from pathlib import Path
 
 from plane_agent.core import resources
+from plane_agent.core.config import get_resource_gate
 from plane_agent.models import providers
 
 
 def probe_health(cfg: dict) -> tuple[str, str]:
-    """返回 (状态, 原因)。判定顺序：Plane → 模型 → RAM → 待命。"""
+    """返回 (状态, 原因)。判定顺序：Plane → 鉴权 → 模型 → RAM → 待命。"""
     plane_cfg = cfg.get("plane") or {}
     base_url = str(plane_cfg.get("base_url") or "").rstrip("/")
     if base_url:
+        import urllib.error
+        import urllib.request
+        # GATE-3：凭据键与 config.py / plane.py 统一为 plane.api_token。
+        token = str(plane_cfg.get("api_token") or "")
         try:
-            import urllib.request
             req = urllib.request.Request(base_url + "/api/v1/users/me/")
-            token = str(plane_cfg.get("api_key") or "")
             if token:
                 req.add_header("Authorization", "Bearer " + token)
             with urllib.request.urlopen(req, timeout=5):
                 pass
+        except urllib.error.HTTPError as exc:
+            # 401/403 是鉴权失败，与「连不上」是不同故障，禁止合并到 Plane 不可达。
+            if exc.code in (401, 403):
+                return "Plane 鉴权失败", f"HTTP {exc.code}"
+            return "Plane 不可达", f"HTTP {exc.code}"
         except Exception as exc:  # noqa: BLE001
             return "Plane 不可达", type(exc).__name__
 
@@ -48,8 +57,7 @@ def probe_health(cfg: dict) -> tuple[str, str]:
 
     ram = resources.sample_ram()
     if ram and ram[2]:  # sample_ram 第三值为 True 表示采样成功
-        gate = (cfg.get("agent") or {}).get("resource_gate") or {}
-        threshold = int(gate.get("min_free_ram_mb", 4096))
+        threshold = int(get_resource_gate(cfg)["min_free_ram_mb"])
         if ram[0] < threshold:
             return "RAM 不足", f"可用 {ram[0]}MB < 闸门 {threshold}MB"
 

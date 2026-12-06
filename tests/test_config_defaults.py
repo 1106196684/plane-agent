@@ -26,9 +26,9 @@ class TestConfigDefaults(unittest.TestCase):
         gate = _default_cfg()["agent"]["resource_gate"]
         self.assertEqual(gate, {
             "enabled": True,
-            "min_free_ram_mb": 4096,
-            "min_free_vram_mb": 2048,
-            "require_free_seconds": 60,
+            "min_free_ram_mb": 1024,   # GATE-1：用户定 1G
+            "min_free_vram_mb": 5120,  # GATE-1：权重+上下文+余量
+            "require_free_seconds": 15,
             "cooldown_seconds": 120,
             "log_every_check": False,
         })
@@ -40,17 +40,17 @@ class TestConfigDefaults(unittest.TestCase):
         self.assertEqual(lm["extra_agent_models"], [])
         self.assertEqual(lm["idle_unload"], {
             "enabled": True,
-            "idle_seconds": 300,
+            "idle_seconds": 60,  # GATE-1：省电优先，空闲即卸
             "unload_on_busy": True,
         })
 
     def test_example_yaml_has_all_keys(self):
         text = (ROOT / "config.example.yaml").read_text(encoding="utf-8")
         for token in (
-            "resource_gate:", "min_free_ram_mb: 4096", "min_free_vram_mb: 2048",
-            "require_free_seconds: 60", "cooldown_seconds: 120", "log_every_check: false",
+            "resource_gate:", "min_free_ram_mb: 1024", "min_free_vram_mb: 5120",
+            "require_free_seconds: 15", "cooldown_seconds: 120", "log_every_check: false",
             "unload_others_before_load: false", "extra_agent_models: []", "idle_unload:",
-            "idle_seconds: 300", "unload_on_busy: true", "ttl_seconds: 900",
+            "idle_seconds: 60", "unload_on_busy: true", "ttl_seconds: 900",
             "resources:", "gpu_index: 0", "nvidia_smi_bin:", "nvidia_smi_timeout_seconds: 5",
         ):
             self.assertIn(token, text, f"config.example.yaml 缺键: {token}")

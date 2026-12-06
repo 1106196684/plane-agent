@@ -118,9 +118,10 @@ def _default_cfg() -> dict:
             # ---- 资源闸门（MEM-1/2）：不足则整轮延后，不领取工单、不加载模型 ----
             "resource_gate": {
                 "enabled": True,
-                "min_free_ram_mb": 4096,
-                "min_free_vram_mb": 2048,
-                "require_free_seconds": 60,
+                # GATE-1：用户定 RAM 1024MB；VRAM 5120 = 权重+上下文+余量；hold 15s。
+                "min_free_ram_mb": 1024,
+                "min_free_vram_mb": 5120,
+                "require_free_seconds": 15,
                 "cooldown_seconds": 120,
                 "log_every_check": False,
             },
@@ -151,7 +152,8 @@ def _default_cfg() -> dict:
             "extra_agent_models": [],
             "idle_unload": {
                 "enabled": True,
-                "idle_seconds": 300,
+                # GATE-1/GATE-2b：用户要省电优先，空闲即卸（60s 防抖）。
+                "idle_seconds": 60,
                 "unload_on_busy": True,
             },
         },
@@ -235,6 +237,29 @@ def _read_config(config_path: Path) -> dict:
     # .json 或其它后缀一律按 JSON 读
     with config_path.open(encoding="utf-8") as fh:
         return json.load(fh) or {}
+
+
+def get_resource_gate(cfg: dict) -> dict:
+    """GATE-1：资源闸门阈值的唯一真相源。
+
+    默认数字只在 `_default_cfg()` 定义一次；本函数合并调用方的显式配置，
+    所有判定点（resources / health / worker / doctor）统一调用，禁止各自
+    再写 `gc.get("...", <硬编码>)` 的第二份默认值。
+    """
+    defaults = _default_cfg()["agent"]["resource_gate"]
+    merged = dict(defaults)
+    explicit = ((cfg or {}).get("agent") or {}).get("resource_gate") or {}
+    merged.update({k: v for k, v in explicit.items() if v is not None})
+    return merged
+
+
+def get_idle_unload(cfg: dict) -> dict:
+    """GATE-1/GATE-2b：空闲卸载配置同样收口，默认只在 _default_cfg() 定义一次。"""
+    defaults = _default_cfg()["local_model"]["idle_unload"]
+    merged = dict(defaults)
+    explicit = ((cfg or {}).get("local_model") or {}).get("idle_unload") or {}
+    merged.update({k: v for k, v in explicit.items() if v is not None})
+    return merged
 
 
 def load_config(path: str | Path | None = None) -> dict:

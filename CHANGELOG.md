@@ -1,5 +1,19 @@
 # 变更说明
 
+## v0.14.0 · 2026-12-06 · GATE 闸门与可观测性批
+
+按产品会话《GATE 正式需求清单》执行，用户定参数：RAM 1024MB、VRAM 不足则后置任务不抢游戏显存、空闲即卸（省电优先）。`min_free_vram_mb=5120` / `idle_seconds=60` 按推荐值落地。
+
+- **GATE-1 阈值统一收口**：`config.py` 新增 `get_resource_gate()` / `get_idle_unload()` 作为唯一真相源；`resources.py` / `health.py` / `worker.py` / `cli.doctor` 去掉各自硬编码 fallback 数字。默认值改为 RAM 1024 / VRAM 5120 / hold 15s / idle 60s；`config.json` 显式写出这四组值（备份在 `state/config.bak/`），`config.example.yaml` 同步。doctor 输出每项阈值的「显式配置 / 隐式默认」来源与 VRAM 门槛构成。
+- **GATE-2a VRAM 判据移到加载前**：`resources.evaluate_gate` 移除 VRAM 判定（只保留 RAM + 持续空闲）；新增纯函数 `resources.vram_can_load()`。`worker._ensure_model` 在调 `gateway.ensure_model` **之前**判真实裸 `vram_free`（此刻模型未加载，不做占用补偿）；不足则写 `model_deferred_vram` 事件并抛 `ModelDeferred`。`handle_issue` 入口另加 `_assert_vram_for_issue()` 前置关卡，保证整轮后置时零 Plane 写入。`run_once` 三处入口（handle / triage / reply）统一捕获 `ModelDeferred` 并走 `_on_model_deferred()`，不写失败标记、不重置空闲计时。云端模型不采样本地显存。
+- **GATE-2b 卸载按 reason 区分**：gate 拒绝时仅 `vram_low` 卸载让路；`ram_low` / `free_not_sustained` 不卸（卸载不省内存）；`_maybe_idle_unload` 默认 60 秒。`model_unload` 事件保留 trigger（busy/idle）并加 reason 字段。
+- **GATE-3 健康探测凭据键名 + 测试有效性**：`health.py` 改用 `plane.api_token`（原 `api_key` 是错键，测试 mock 同错键导致恒绿）；401/403 独立为「Plane 鉴权失败」状态，不再并入「Plane 不可达」；测试改真实键名并加变异体对照。
+- **GATE-4/5 暴露面收窄**：`config.json` 的 `webhook.allowed_origins` 显式写 localhost:8080 与 192.168.31.13:8080；`bind` 从 `0.0.0.0` 改为 `127.0.0.1`（手机 SSE 本期不做）。
+- **GATE-6 状态出口**：`cli.py` 新增 `status` 子命令，三行内输出当前状态、原因、关键数字（显存/RAM 与门槛），只读 `health.py` 与资源产出，不新建判定逻辑。
+- **测试**：新增 13 项 GATE 专项测试（加载前判据、后置零 Plane 写入、云端免判、变异体对照、鉴权三态）；旧测试按新语义更新。九步门禁全绿（93 AST / 459 单测 / 20 评测 / 9 prompt / diff / 凭据 0）。
+- **待用户真机**：Plane 启动后验健康四态、看板刷新 8 条、状态流转端到端；参数变更需重启 watch 进程才生效。
+- **另起批次**：用户已拍板「失败评论标注已解决」「产出过短+校验失败停 Clarifying」，但两项属状态流转改造，不在 GATE 批范围，另出正式需求单。
+
 ## v0.13.0 · 2026-12-06 · Oil 视频对照改造 M1~M8（程序硬卡 / 测试分层 / 规则单轨）
 
 按产品会话《Oil 视频观点对照》清单执行，四项决策均取推荐方案（pyproject 单一来源 / 文档按批次归档 / 4B 只做执行层复核 / 加 --tests 参数）。

@@ -170,17 +170,24 @@ def evaluate_gate(
 
     返回 (decision, new_state)。new_state 由调用方持久化；本函数不写磁盘。
 
-    判定顺序：disabled → RAM fail-open → RAM 阈值 → VRAM 阈值 → 持续空闲。
+    判定顺序：disabled → RAM fail-open → RAM 阈值 → 持续空闲。
+
+    GATE-2a：VRAM 判定已从本函数移除，改到 worker._ensure_model 加载前。
+    原因：此处是每轮 run 开头，agent 模型可能仍加载着（keep_alive），读到的是
+    被自身占用后的余量；加载前判才能拿到真实余量，与「加载后仍留够工作空间」
+    的门槛口径一致。RAM 与是否加载模型无关，仍在此提前拦截。
+
     资源不达标会清 first_free_at；仅「达标但持续时间不足」保留 first_free_at。
     拒绝时不改 deferred_at，由调用方写完 defer 事件后再打点。
     """
-    gc = cfg.get("agent", {}).get("resource_gate", {})
+    from .config import get_resource_gate
+
+    gc = get_resource_gate(cfg)
     if not gc.get("enabled", True):
         return GateDecision(True, "disabled", snapshot), GateState()
 
-    min_ram = int(gc.get("min_free_ram_mb", 4096))
-    min_vram = int(gc.get("min_free_vram_mb", 2048))
-    hold_seconds = int(gc.get("require_free_seconds", 60))
+    min_ram = int(gc["min_free_ram_mb"])
+    hold_seconds = int(gc["require_free_seconds"])
 
     def reject(reason: str) -> tuple[GateDecision, GateState]:
         """资源不达标：清 first_free_at，保留 deferred_at 供 cooldown 判定。"""
@@ -195,15 +202,11 @@ def evaluate_gate(
     if snapshot.ram_free_mb < min_ram:
         return reject("ram_low")
 
-    # VRAM 采样失败：仅按 RAM 判定；reason 后缀标明降级，便于 doctor/trace 归因。
-    if snapshot.available_vram and snapshot.vram_free_mb is not None:
-        if snapshot.vram_free_mb < min_vram:
-            return reject("vram_low")
-        suffix = ""
-    else:
-        suffix = "+vram_unavailable_ram_only"
+    # GATE-2a：VRAM 判定移到 worker._ensure_model 加载前；此处不再判 vram_low。
+    # reason 后缀保留 vram 采样可用性标记，便于 doctor/trace 归因。
+    suffix = "" if (snapshot.available_vram and snapshot.vram_free_mb is not None) else "+vram_unavailable"
 
-    # 到这里资源达标（或 VRAM 降级），检查持续空闲。
+    # 到这里 RAM 达标，检查持续空闲。
     if hold_seconds <= 0:
         return GateDecision(True, "free_sustained" + suffix, snapshot), GateState(
             state.first_free_at, None
@@ -221,13 +224,34 @@ def evaluate_gate(
 
 def should_log_defer(state: GateState, cfg: dict, now: float) -> bool:
     """cooldown 判定：阻塞期内按 cooldown_seconds 限流日志。"""
-    gc = cfg.get("agent", {}).get("resource_gate", {})
+    from .config import get_resource_gate
+
+    gc = get_resource_gate(cfg)
     if gc.get("log_every_check", False):
         return True
     if state.deferred_at is None:
         return True
-    cooldown = int(gc.get("cooldown_seconds", 120))
+    cooldown = int(gc["cooldown_seconds"])
     return now - state.deferred_at >= cooldown
+
+
+def vram_can_load(cfg: dict, vram_free_mb: int | None, vram_available: bool) -> tuple[bool, int]:
+    """GATE-2a：加载前 VRAM 判据（单点收口，纯函数）。
+
+    门槛 `min_free_vram_mb` = 模型权重 + 上下文 KV cache + 安全余量，
+    即「加载完仍留得下工作空间」的总余量，不是单纯权重大小。
+    调用时机：worker._ensure_model 调 gateway.ensure_model 之前，此时模型尚未加载，
+    裸 `vram_free` 即真实余量，不加回自身占用、不做补偿。
+
+    采样失败按 fail-open 放行（与 RAM 采样失败同口径），避免 agent 永久停摆。
+    返回 (是否可加载, 门槛 MB)。
+    """
+    from .config import get_resource_gate
+
+    threshold = int(get_resource_gate(cfg)["min_free_vram_mb"])
+    if not vram_available or vram_free_mb is None:
+        return True, threshold
+    return vram_free_mb >= threshold, threshold
 
 
 def mark_defer_logged(state: GateState, now: float) -> GateState:

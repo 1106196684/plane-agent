@@ -76,6 +76,20 @@ class SkipIssue(Exception):
         self.detail = detail
 
 
+class ModelDeferred(Exception):
+    """GATE-2a：本地显存不足，模型不加载、工单整轮后置。
+
+    与「加载失败」区分：deferred 是主动让路（游戏占显存），不是故障，
+    不写 model_load_failed、不写任何 Plane 字段、不重置空闲卸载计时。
+    """
+
+    def __init__(self, vram_free_mb: int | None, required_mb: int) -> None:
+        detail = f"显存 {vram_free_mb}MB < 门槛 {required_mb}MB"
+        super().__init__(detail)
+        self.vram_free_mb = vram_free_mb
+        self.required_mb = required_mb
+
+
 def _pick_state(states: list[dict], group: str) -> dict | None:
     for st in states:
         if st.get("group") == group:
@@ -208,8 +222,10 @@ class Worker:
         self.verify_state_after_write = bool(self.agent_cfg.get("verify_state_after_write", True))
         # OPT-3 语义级熔断：状态不符累计到这个次数转 needs_human，停止自动重试。
         self.max_state_mismatches = max(1, int(self.agent_cfg.get("max_state_mismatches", 2)))
-        # MEM-3：资源闸门配置；整轮准入在 run_once 的 flush_outbox 之后判定。
-        self.resource_gate_cfg = self.agent_cfg.get("resource_gate") or {}
+        # GATE-1：资源闸门配置走统一收口，整轮准入在 run_once 的 flush_outbox 之后判定。
+        from .config import get_resource_gate
+
+        self.resource_gate_cfg = get_resource_gate(self.cfg)
 
     def _backoff_target(self, states: list[dict], backlog: dict | None) -> dict | None:
         """SM-1：5 条失败回退分支的唯一目标解析入口——从真值表派生。
@@ -419,15 +435,70 @@ class Worker:
             payload={"status": status, "elapsed_ms": elapsed_ms, "error": err[:120]},
         )
 
+    def _assert_vram_for_issue(self, issue_id: str | None = None) -> None:
+        """GATE-2a：工单处理前判真实显存余量，不足则抛 ModelDeferred 整轮后置。
+
+        与 _ensure_model 内判据共用 resources.vram_can_load（单一收口）。
+        此处是「不写任何 Plane 字段」的关卡：必须在 _open_progress / _preflight
+        写评论或改状态之前调用。云端默认模型不占本地显存，直接放行。
+        """
+        from ..models.gateway_common import is_cloud_model
+
+        model = str(
+            self.cfg.get("llm", {}).get("default_model")
+            or self.agent_cfg.get("triage_model")
+            or ""
+        )
+        if model and is_cloud_model(self.cfg, model):
+            return
+        free, _total, available = resources.sample_vram(self.cfg)
+        can_load, required = resources.vram_can_load(self.cfg, free, available)
+        if not can_load:
+            self.store.meta_set(
+                "last_model_deferred",
+                f"vram_free={free} required={required} at={int(time.time())}",
+            )
+            self.store.log_event(
+                "model_deferred_vram",
+                issue_id=issue_id,
+                payload={"path": "preflight", "vram_free_mb": free, "required_mb": required},
+            )
+            raise ModelDeferred(free, required)
+
     def _ensure_model(
         self, path: str, model: str, issue_id: str | None = None,
     ) -> bool:
-        """MEM-7 补齐：统一模型保障入口，成功/失败都落事件，闭合 trace 观测。
+        """MEM-7 + GATE-2a：统一模型保障入口。
+
+        GATE-2a 结构性修正：在调用 gateway.ensure_model **之前**判真实显存余量。
+        此时模型尚未加载（空闲已卸载），裸 vram_free 即真实余量——不像旧版在
+        run 开头判（模型可能仍 keep_alive 着，读到被自身占用后的值）。
+
+        - 云端模型不占本地显存，直接放行。
+        - 显存不足：不加载，写 model_deferred_vram 事件，抛 ModelDeferred 由
+          run_once 统一收口为「整轮后置」（四处调用点不各写失败处理）。
+        - 显存采样失败：fail-open 放行，与 RAM 采样失败同口径。
+        - 加载真失败：仍写 model_load_failed，返回 False，保持既有语义。
 
         path 取 handle / reflection / triage / reply；payload 只记路径与模型名，
-        不含 URL、token 等敏感字段。返回 gateway.ensure_model 原值，
-        各调用方原有的失败处理语义（warning / 跳过 / 仍尝试）保持不变。
+        不含 URL、token 等敏感字段。
         """
+        from ..models.gateway_common import is_cloud_model
+
+        if not is_cloud_model(self.cfg, model):
+            free, _total, available = resources.sample_vram(self.cfg)
+            can_load, required = resources.vram_can_load(self.cfg, free, available)
+            if not can_load:
+                self.store.log_event(
+                    "model_deferred_vram",
+                    issue_id=issue_id,
+                    payload={
+                        "path": path, "model": model,
+                        "vram_free_mb": free, "required_mb": required,
+                    },
+                )
+                raise ModelDeferred(free, required)
+
         ok = self.gateway.ensure_model(self.cfg, model)
         self.store.log_event(
             "model_load" if ok else "model_load_failed",
@@ -619,6 +690,10 @@ class Worker:
         """
         seq = f"{project.get('identifier', '?')}-{issue.get('sequence_id', '?')}"
         log.info("领取 %s %s", seq, issue["name"])
+
+        # GATE-2a：显存不足必须在写任何 Plane 字段（进度评论 / 状态）之前拦住。
+        # _ensure_model 内仍有判据，此处前置是为了满足「整轮撤销、零 Plane 写入」。
+        self._assert_vram_for_issue(issue["id"])
 
         backlog = self._preflight(project, issue, states, seq)
         developing, review = self._resolve_flow_states(states)
@@ -1579,21 +1654,28 @@ class Worker:
         log.info("资源闸门拒绝本轮: %s（RAM %sMB / VRAM %sMB）", decision.reason,
                  snapshot.ram_free_mb, snapshot.vram_free_mb)
 
-        # 资源紧张时主动释放 agent 模型，给游戏/高内存任务让路。
-        lm = self.cfg.get("local_model", {})
-        if lm.get("idle_unload", {}).get("unload_on_busy", True):
+        # GATE-2b：仅 vram_low 卸载让路（显存给游戏）；ram_low 卸载不省内存、
+        # free_not_sustained 更不该卸——两者都取消无效卸载。
+        # GATE-2a：VRAM 判定已移到加载前，evaluate_gate 不再产生 vram_low，
+        # 这里保留分支是为了兼容显式配置的历史事件与外部调用，不删收口。
+        from .config import get_idle_unload
+
+        idle = get_idle_unload(self.cfg)
+        if decision.reason == "vram_low" and idle.get("unload_on_busy", True):
             unloaded = self.gateway.unload_agent_models(self.cfg)
             if unloaded:
                 self.store.log_event(
                     "model_unload",
-                    payload={"trigger": "busy", "models": unloaded},
+                    payload={"trigger": "busy", "models": unloaded, "reason": decision.reason},
                 )
         return False
 
     def _maybe_idle_unload(self, *, has_work: bool = False) -> None:
         """无可执行任务且 LLM 闲置超阈值时，主动卸载 agent-owned 模型。"""
+        from .config import get_idle_unload
+
         lm = self.cfg.get("local_model", {})
-        idle = lm.get("idle_unload") or {}
+        idle = get_idle_unload(self.cfg)
         if (
             self.cfg.get("executor") != "llm"
             or not lm.get("enabled", True)
@@ -1610,7 +1692,7 @@ class Worker:
         last = self.store.last_llm_activity_at()
         if last is None:
             return
-        idle_seconds = int(idle.get("idle_seconds", 300))
+        idle_seconds = int(idle["idle_seconds"])
         if time.time() - last < idle_seconds:
             return
         unloaded = self.gateway.unload_agent_models(self.cfg)
@@ -1650,6 +1732,18 @@ class Worker:
                 "stage": stage,
                 "surface": notify.should_surface(level, notify.DEFAULT_BUDGET),
             },
+        )
+
+    def _on_model_deferred(self, exc: ModelDeferred, issue_id: str | None = None) -> None:
+        """GATE-2a：ModelDeferred 的唯一收口——整轮后置，零 Plane 写入。
+
+        不设 done、不写失败标记、不发评论、不改状态；工单保持原状态等下一轮。
+        resource_defer 事件由 _resource_gate_allows 按 cooldown 写，此处只记日志，
+        避免每 15 秒刷屏；model_deferred_vram 事件已在判据处写过。
+        """
+        log.info(
+            "显存不足，整轮后置（不加载模型、不改工单）: 可用 %sMB < 门槛 %sMB",
+            exc.vram_free_mb, exc.required_mb,
         )
 
     def run_once(self) -> int:
@@ -1738,6 +1832,8 @@ class Worker:
                     try:
                         self.run_triage(project, issue, states)
                         handled += 1
+                    except ModelDeferred as exc:
+                        self._on_model_deferred(exc, issue["id"])
                     except Exception:  # noqa: BLE001
                         log.warning("分诊失败 %s: %s", issue.get("sequence_id"), traceback.format_exc(limit=2))
                     continue
@@ -1774,6 +1870,8 @@ class Worker:
                         seen_updated_at=self.issue_updated_at(project, issue["id"]),
                     )
                     handled += 1
+                except ModelDeferred as exc:
+                    self._on_model_deferred(exc, issue["id"])
                 except SkipIssue as skip:
                     log.info("跳过（%s），等用户补充后再试", skip.reason)
                     # SM-1/端到端：agent 自身失败类（弃答/过短/校验失败）与异常路径同口径——
@@ -1815,6 +1913,8 @@ class Worker:
                     try:
                         if self.reply_to_comments(project, issue):
                             handled += 1
+                    except ModelDeferred as exc:
+                        self._on_model_deferred(exc, issue["id"])
                     except Exception as exc:  # noqa: BLE001
                         log.warning("回复评论失败: %s", exc)
         # MEM-5：本轮无活跃/可领取工单且 LLM 长期闲置 → 主动卸载 agent 模型。

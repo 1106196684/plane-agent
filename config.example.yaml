@@ -110,9 +110,9 @@ agent:
   # ---- 资源闸门（MEM-1/2）：资源不足时整轮延后，不改状态、不评论、不加载模型 ----
   resource_gate:
     enabled: true             # false = 关闭闸门，退回旧的"有活就干"行为
-    min_free_ram_mb: 4096     # 保留 4GB 系统内存给桌面/浏览器/游戏
-    min_free_vram_mb: 2048    # 8GB 显卡留 2GB 余量；高显存游戏会触发延后
-    require_free_seconds: 60  # 资源达标后需持续这么久才放行，防抖动
+    min_free_ram_mb: 1024     # GATE-1：用户定 1GB；RAM 门槛只管系统内存
+    min_free_vram_mb: 5120    # GATE-1：权重4270+上下文512+余量338；加载后仍留够工作空间
+    require_free_seconds: 15  # GATE-1：15s 防抖，历史 60s 误拦过 RAM 4825MB 的可用状态
     cooldown_seconds: 120     # 同一段阻塞期最多每 2 分钟写一条 defer 事件
     log_every_check: false    # true = 每轮都写 defer 事件（排障用，会刷屏）
 
@@ -161,8 +161,8 @@ local_model:
                          # 需要纳入 agent-owned 定向卸载范围的模型 ID（可选）
   idle_unload:
     enabled: true
-    idle_seconds: 300    # 5 分钟无 LLM 调用即卸载 agent 模型
-    unload_on_busy: true # 资源闸门拒绝时主动释放 agent 模型，给游戏/高内存任务让路
+    idle_seconds: 60     # GATE-1：省电优先，60s 无 LLM 调用即卸载（加载慢可接受）
+    unload_on_busy: true # GATE-2b：仅 vram_low 让路时卸载；ram_low 不卸（不省内存）
 
 # ---- 资源采样（MEM-1）：闸门判定用的 RAM/VRAM 数据来源 ----
 # 采样始终可用，不设总开关；是否真正生效由 agent.resource_gate.enabled 控制。

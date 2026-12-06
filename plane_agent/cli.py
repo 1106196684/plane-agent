@@ -1,4 +1,4 @@
-"""plane-agent 统一入口：doctor / once / watch。"""
+"""plane-agent 统一入口：doctor / status / once / watch / trace / unload。"""
 
 from __future__ import annotations
 
@@ -140,6 +140,34 @@ def trace(cfg: dict, run_id: int | None) -> None:
             )
 
 
+def _gate_config_report(cfg: dict) -> dict:
+    """GATE-1：报告当前生效阈值及每项是显式配置还是隐式默认。"""
+    from plane_agent.core.config import _default_cfg, get_resource_gate, get_idle_unload
+
+    effective = get_resource_gate(cfg)
+    defaults = _default_cfg()["agent"]["resource_gate"]
+    explicit = ((cfg.get("agent") or {}).get("resource_gate") or {})
+    sources = {k: ("explicit" if k in explicit else "default") for k in effective}
+    idle = get_idle_unload(cfg)
+    idle_defaults = _default_cfg()["local_model"]["idle_unload"]
+    idle_explicit = ((cfg.get("local_model") or {}).get("idle_unload") or {})
+    return {
+        "resource_gate": {
+            "effective": effective,
+            "source": sources,
+            "note": "source=default 表示未在 config 显式配置，取 _default_cfg 默认值",
+        },
+        "idle_unload": {
+            "effective": idle,
+            "source": {k: ("explicit" if k in idle_explicit else "default") for k in idle},
+        },
+        "vram_threshold_basis": (
+            "min_free_vram_mb = 模型权重 + 上下文 KV cache + 安全余量；"
+            f"当前 {effective['min_free_vram_mb']}MB"
+        ),
+    }
+
+
 def doctor(cfg: dict) -> None:
     plane = PlaneClient(
         cfg["plane"]["base_url"],
@@ -202,11 +230,57 @@ def doctor(cfg: dict) -> None:
                 "reason": snapshot.reason,
             },
             "gate": {"allowed": decision.allowed, "reason": decision.reason},
+            # GATE-1：打印当前生效阈值 + 隐式默认/显式配置标记，避免"不知道有门槛"。
+            "gate_config": _gate_config_report(cfg),
             "loaded_agent_models": get_gateway(cfg).loaded_agent_models(cfg),
         },
         "projects": rows,
     }
     print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+def status(cfg: dict) -> None:
+    """GATE-6：三行内人话状态。不新建判定逻辑——只读 health.txt 与资源产出。"""
+    from plane_agent.core.config import get_resource_gate
+    from plane_agent.core.health import probe_health
+    from plane_agent.core.state import StateStore
+
+    state, reason = probe_health(cfg)
+    gate = get_resource_gate(cfg)
+    store = StateStore(_data_dir(cfg) / "agent.db")
+    defer_events = store.events_by_kinds(("model_deferred_vram", "resource_defer"), limit=1)
+    last_defer = defer_events[-1] if defer_events else None
+
+    # 显存数字：优先取最近一次 defer 事件，否则取实时采样。
+    vram_free = None
+    if last_defer:
+        try:
+            payload = json.loads(last_defer.get("payload") or "{}")
+            vram_free = payload.get("vram_free_mb")
+        except (ValueError, TypeError):
+            pass
+    if vram_free is None:
+        snap = resources.take_snapshot(cfg)
+        vram_free = snap.vram_free_mb
+
+    # 第一行：状态 + 原因（区分显存让路 / RAM 不足 / 不可达 / 待命）。
+    print(f"状态: {state} | {reason}")
+    if last_defer and last_defer.get("kind") == "model_deferred_vram":
+        try:
+            payload = json.loads(last_defer.get("payload") or "{}")
+            print(
+                f"原因: 显存不足，模型未加载（让路给游戏）"
+                f" | 显存 {payload.get('vram_free_mb')}MB / 模型需 {payload.get('required_mb')}MB"
+            )
+        except (ValueError, TypeError):
+            pass
+    else:
+        print(f"原因: {reason}")
+    print(
+        f"阈值: 显存需 {gate['min_free_vram_mb']}MB"
+        f" / RAM 门槛 {gate['min_free_ram_mb']}MB"
+        f" | 当前显存 {vram_free}MB"
+    )
 
 
 class _FileLock:
@@ -294,6 +368,7 @@ def main(argv: list[str] | None = None) -> None:
     sub = parser.add_subparsers(dest="mode")
 
     sub.add_parser("doctor", help="自检配置、token、连通性与待处理工单")
+    sub.add_parser("status", help="三行内查看 agent 当前状态与生效阈值")
     sub.add_parser("once", help="跑一轮就退出")
     p_watch = sub.add_parser("watch", help="持续轮询")
     p_watch.add_argument("--interval", type=int, help="轮询秒数，覆盖配置")
@@ -311,6 +386,10 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.mode == "doctor":
         doctor(cfg)
+        return
+
+    if args.mode == "status":
+        status(cfg)
         return
 
     if args.mode == "trace":
