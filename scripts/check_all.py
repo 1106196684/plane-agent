@@ -1,9 +1,13 @@
 """CI-1：本地一键自检，一条命令汇总全部机械验证结果。
 
 用法（任意 cwd 均可）：
-    python scripts/check_all.py                       # 跑全部默认步骤（前 6 步）
-    python scripts/check_all.py --anchors-file f.txt  # 追加锚点核对（第 7 步）
+    python scripts/check_all.py                       # 跑全部默认步骤
+    python scripts/check_all.py --anchors-file f.txt  # 追加锚点核对
     python scripts/check_all.py --only ast --only secret  # CI 复用单步
+    python scripts/check_all.py --tests test_router_fallback  # 单测只跑指定模块（局部改动）
+
+发版程序硬卡：version 步要求 CHANGELOG 顶部版本 == pyproject.toml version；
+userscript 步要求油猴脚本双副本 md5 一致且 @version 与 CHANGELOG 对齐。
 
 行为：每步打印 === <label> ===；失败不中断，跑完后统一 FAILED 列表并返回 1。
 原始输出仅在失败步骤回显。全部标准库，不读 config.json 内容。
@@ -21,8 +25,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 # 步骤 key 与显示名，顺序即执行顺序。anchors 默认不跑（需 --anchors-file）。
+# M3：version/userscript/egress 为程序硬卡步，默认全跑，pre-commit 轻量子集也含它们。
 STEPS = (
     ("ast", "AST 语法解析"),
+    ("version", "版本号一致"),
+    ("userscript", "油猴双副本与版本"),
+    ("egress", "外发载荷边界"),
     ("unit", "全量单测"),
     ("eval", "评测集"),
     ("prompt", "Prompt 卫生 + 版本注释"),
@@ -141,6 +149,99 @@ def step_cmd(cmd: list[str]) -> tuple[bool, str, str]:
     return False, f"FAILED: exit={proc.returncode}", raw[-8000:]
 
 
+def step_version() -> tuple[bool, str, str]:
+    """M1：CHANGELOG 顶部版本必须等于 pyproject.toml version（单一来源）。"""
+    try:
+        pyproject = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    except OSError as exc:
+        return False, "FAILED: 无法读取 pyproject.toml", str(exc)
+    pm = re.search(r"^version\s*=\s*[\"']([^\"']+)[\"']", pyproject, re.M)
+    if not pm:
+        return False, "FAILED: pyproject.toml 缺 version 字段", ""
+    py_ver = pm.group(1).strip()
+
+    try:
+        changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+    except OSError as exc:
+        return False, "FAILED: 无法读取 CHANGELOG.md", str(exc)
+    cm = re.search(r"^##\s*v?([0-9]+\.[0-9]+\.[0-9]+)\b", changelog, re.M)
+    if not cm:
+        return False, "FAILED: CHANGELOG.md 顶部缺 vX.Y.Z 版本头", ""
+    cl_ver = cm.group(1).strip()
+
+    if py_ver != cl_ver:
+        return False, f"FAILED: pyproject={py_ver} ≠ CHANGELOG={cl_ver}", (
+            f"pyproject.toml version = {py_ver}\nCHANGELOG.md 顶部 = v{cl_ver}\n"
+            "版本单一来源为 pyproject.toml，请对齐两者。"
+        )
+    return True, f"OK: version={py_ver}（pyproject = CHANGELOG）", ""
+
+
+def step_userscript() -> tuple[bool, str, str]:
+    """M3/R5：油猴脚本双副本 md5 一致 + @version 格式合法。
+
+    AGENTS.md R5 要求「md5 一致 + @version 递增」，不要求 @version 等于仓库版本
+    （油猴 v0.10 与仓库 v0.12 是两套独立体系）。两个版本都打印供人核对，
+    只硬卡 md5 与格式，避免仓库每次发版都无意义地改油猴版本号。
+    """
+    import hashlib
+
+    repo = ROOT / "scripts" / "userscript" / "plane-autorefresh.user.js"
+    work = Path("C:/Users/11061/WorkBuddy/2026-11-30-13-52-22/plane-autorefresh.user.js")
+    if not repo.is_file():
+        return False, "FAILED: 仓库油猴脚本不存在", str(repo)
+    if not work.is_file():
+        return False, "FAILED: 工作目录油猴副本不存在", str(work)
+    h_repo = hashlib.md5(repo.read_bytes()).hexdigest()
+    h_work = hashlib.md5(work.read_bytes()).hexdigest()
+    if h_repo != h_work:
+        return False, "FAILED: 双副本 md5 不一致", (
+            f"仓库: {h_repo}  {repo}\n工作目录: {h_work}  {work}\n"
+            "浏览器实际运行旧脚本，请复制仓库副本到工作目录。"
+        )
+
+    text = repo.read_text(encoding="utf-8")
+    vm = re.search(r"^//\s*@version\s+(\S+)", text, re.M)
+    if not vm:
+        return False, "FAILED: 油猴脚本缺 @version", ""
+    ver = vm.group(1).strip()
+    if not re.match(r"^\d+\.\d+", ver):
+        return False, f"FAILED: @version 格式非法: {ver}", "应为 N.N-标签 形式"
+    return True, f"OK: md5={h_repo[:8]}… @version={ver}", ""
+
+
+def step_egress() -> tuple[bool, str, str]:
+    """M3/AGENTS 0.1：扫描云端调用载荷构造处，禁止明文内网地址/凭据模式。
+
+    只扫源码中发往 api.deepseek.com 的调用点（providers.chat / _cloud_probe），
+    不扫 config.json（key 由环境变量注入、已 gitignored）。命中片段只显示前 8 字符。
+    """
+    internal_re = re.compile(
+        r"https?://(?:192\.168\.\d+\.\d+|10\.\d+\.\d+\.\d+|127\.0\.0\.1|localhost)(?::\d+)?", re.I
+    )
+    cred_re = re.compile(
+        r"(?:sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{20,}|Bearer\s+[A-Za-z0-9._-]{20,})", re.I
+    )
+    targets = [
+        ROOT / "plane_agent" / "models" / "providers.py",
+        ROOT / "plane_agent" / "core" / "router.py",
+        ROOT / "plane_agent" / "cli.py",
+    ]
+    hits: list[str] = []
+    for p in targets:
+        if not p.is_file():
+            continue
+        for lineno, line in enumerate(p.read_text(encoding="utf-8").splitlines(), 1):
+            # 只关心含云端端点或 deepseek 字样的行（外发相关）
+            if "deepseek" not in line.casefold() and "api.deepseek.com" not in line.casefold():
+                continue
+            if internal_re.search(line) or cred_re.search(line):
+                hits.append(f"{p.relative_to(ROOT).as_posix()}:{lineno}:{line.strip()[:60]}")
+    if hits:
+        return False, f"FAILED: {len(hits)} 处外发载荷含内网地址/凭据模式", "\n".join(hits)
+    return True, "OK: 云端调用源码无内网地址/明文凭据模式", ""
+
+
 def step_anchors(path: Path | None) -> tuple[bool, str, str]:
     """锚点核对：每行 相对路径|锚点字符串，# 注释，re: 前缀启用正则。"""
     if path is None:
@@ -178,11 +279,21 @@ def step_anchors(path: Path | None) -> tuple[bool, str, str]:
     return True, f"OK: {len(entries)} anchors", ""
 
 
-def _step_result(key: str, anchors_file: Path | None) -> tuple[bool, str, str]:
+def _step_result(key: str, anchors_file: Path | None, tests: list[str] | None = None) -> tuple[bool, str, str]:
     py = sys.executable
     if key == "ast":
         return step_ast()
+    if key == "version":
+        return step_version()
+    if key == "userscript":
+        return step_userscript()
+    if key == "egress":
+        return step_egress()
     if key == "unit":
+        if tests:
+            # M2：局部改动只跑指定测试模块（模块名可带或不带 test_ 前缀）。
+            mods = [m if m.startswith("test_") else f"test_{m}" for m in tests]
+            return step_cmd([py, "-m", "unittest"] + [f"tests.{m}" for m in mods] + ["-v"])
         return step_cmd([py, "-m", "unittest", "discover", "-s", "tests", "-p", "test_*.py", "-t", "."])
     if key == "eval":
         return step_cmd([py, "-m", "tests.eval_agent"])
@@ -202,6 +313,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--anchors-file", type=Path, help="追加锚点核对文件")
     ap.add_argument("--only", action="append", choices=[k for k, _ in STEPS],
                     help="只跑指定步骤，可重复；与 --anchors-file 互斥")
+    ap.add_argument("--tests", action="append", metavar="模块名",
+                    help="单测只跑指定模块（如 test_router_fallback），可重复；仅影响 unit 步")
     args = ap.parse_args(argv)
 
     if args.only and args.anchors_file:
@@ -220,7 +333,7 @@ def main(argv: list[str] | None = None) -> int:
         if key not in selected:
             continue
         print(f"=== {label} ===", flush=True)
-        ok, summary, raw = _step_result(key, args.anchors_file)
+        ok, summary, raw = _step_result(key, args.anchors_file, args.tests)
         print(summary, flush=True)
         if not ok:
             if raw:

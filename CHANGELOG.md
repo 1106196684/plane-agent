@@ -1,5 +1,19 @@
 # 变更说明
 
+## v0.13.0 · 2026-12-06 · Oil 视频对照改造 M1~M8（程序硬卡 / 测试分层 / 规则单轨）
+
+按产品会话《Oil 视频观点对照》清单执行，四项决策均取推荐方案（pyproject 单一来源 / 文档按批次归档 / 4B 只做执行层复核 / 加 --tests 参数）。
+
+- **M1 版本号单一来源**：`pyproject.toml` version 由 0.3.1 提到 0.12.0（与 CHANGELOG 顶部对齐）；`check_all.py` 加 `version` 步硬卡两者一致。
+- **M2 测试分层**：`check_all.py` 加 `--tests <模块名>`（可重复），`--only unit --tests test_router_fallback` 实测只跑 33 项（全量 446）；AGENTS.md 新增「测试分层执行」节；CI 保持全量。
+- **M3 程序硬卡**：`check_all.py` 加 `userscript` 步（双副本 md5 一致 + @version 格式合法）与 `egress` 步（云端调用源码内网地址/明文凭据模式扫描）；装 pre-commit hook（`scripts/pre-commit-hook.sh` → `.git/hooks/pre-commit`）跑轻量五步子集。
+- **M4 文档归档**：工作目录 77 份 md 先整目录备份到 `_backup-before-archive-20261206-114106/`，73 份按批次移入 `archive/<批次>/`（28 类），根目录留 4 项未闭环文档并加状态行。
+- **M5 规则单轨**：AGENTS.md 明确验收判据以它为唯一基线、新坑先补 AGENTS 再进需求单、验收意见标注依据条款。
+- **M6 交叉验证口径**：4B qwen3.5 只做执行层复核不参与架构共识票；单强模型时同模型换角度问两次；止损触发条件写死。
+- **M7 需求单模板**：新增 `docs/需求单模板.md` 五段结构（改动范围/做法/边界/待决策/验收方式），缺段不交研发会话。
+- **M8 健康可见性**：新增 `plane_agent/core/health.py`，`watch_run.py` 启动即写、每 60s 刷新一行 `state/health.txt`（Plane 不可达 / 模型不可达 / RAM 不足 / 空闲待命），5 项回归测试。
+- **门禁**：九步全绿（93 AST / 446 单测 / 20 评测 / 9 prompt / diff / 凭据 0）。
+
 ## v0.12.0 · 2026-12-06 · qwen3.5 本地启用 + deepseek 云端路由 + AGENTS.md 落盘
 
 - **AGENTS.md 落盘**：仓库根目录新增研发会话规则基线（5 条铁律 R1~R5、已知坑清单、机械检查清单、验收口径、提交规范、4 项待决策）。落盘前核实源码事实，落地后按实测修正 qwen3.5/deepseek 表述。

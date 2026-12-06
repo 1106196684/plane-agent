@@ -61,10 +61,37 @@ def _inject_user_env() -> None:
         log.warning("读取用户环境变量失败: %s", exc)
 
 
+def _start_health_reporter(cfg: dict) -> None:
+    """M8：每 60 秒把「为什么没在干活」写成一行 state/health.txt。
+
+    独立于 watch 主循环，探测失败只降级为文本，不打断 watch。
+    """
+    import threading
+
+    from plane_agent.core.health import write_health
+
+    def loop() -> None:
+        while True:
+            line = write_health(cfg, _LOG_DIR)
+            log.info("health: %s", line)
+            threading.Event().wait(60)
+
+    try:
+        write_health(cfg, _LOG_DIR)  # 启动即写一行，用户无需等第一个 60s
+        threading.Thread(target=loop, name="health", daemon=True).start()
+    except Exception as exc:  # noqa: BLE001
+        log.warning("健康状态线程启动失败: %s", type(exc).__name__)
+
+
 def main() -> None:
     _inject_user_env()
+    from plane_agent.cli import load_config
     from plane_agent.cli import main as cli_main
 
+    try:
+        _start_health_reporter(load_config())
+    except Exception as exc:  # noqa: BLE001
+        log.warning("健康状态初始化失败: %s", type(exc).__name__)
     cli_main(["watch"])
 
 
