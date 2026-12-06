@@ -1,6 +1,6 @@
 # GATE 批交付说明（v0.14.0）
 
-> 基线 HEAD `9f50913`（v0.13.0）→ 本批 commit hash 提交后回填。
+> 基线 HEAD `9f50913`（v0.13.0）→ 本批 commit hash = c2b9f5b。
 > 依据：产品会话《plane-agent 闸门与可观测性批（GATE）正式需求清单》。
 
 ## 1. 三条用户决策的落点
