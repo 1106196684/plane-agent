@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from plane_agent.core.config import DEFAULT_RESEARCH_FALLBACK_PATTERNS, _default_cfg  # noqa: E402
 from plane_agent.core.router import (  # noqa: E402
+    parse_routes,
     realtime_signal,
     research_fallback_patterns,
     resolve_context,
@@ -51,6 +52,50 @@ class TestRealtimeSignal(unittest.TestCase):
         cfg["agent"]["research_fallback_patterns"] = ["[unclosed"]
         self.assertEqual(realtime_signal({"description_stripped": "含 [unclosed 的文本"}, cfg), "[unclosed")
         self.assertEqual(realtime_signal({"description_stripped": "普通文本"}, cfg), "")
+
+
+class TestCloudRouteKeyFallback(unittest.TestCase):
+    """NET-1 收口：云端 route 未写 api_key 时回退到 providers.deepseek_api_key。
+
+    根因：route.api_key 空串经 parse_routes 变 None，executor 直接拿它去调云端 →
+    401；而 cli._cloud_probe 已有回退逻辑，两条路径不一致。测试锁定统一收口。
+    """
+
+    def test_deepseek_route_without_key_falls_back_to_provider_env(self):
+        cfg = _default_cfg()
+        cfg["providers"]["deepseek_api_key"] = "env-injected-key"
+        cfg["routes"] = [{
+            "labels": ["cloud"], "model": "deepseek-flash", "provider": "deepseek",
+            "base_url": "https://api.deepseek.com", "api_key": "",
+        }]
+        routes = parse_routes(cfg)
+        self.assertEqual(routes[0].api_key, "env-injected-key")
+        self.assertEqual(routes[0].provider, "deepseek")
+
+    def test_explicit_route_key_takes_precedence(self):
+        cfg = _default_cfg()
+        cfg["providers"]["deepseek_api_key"] = "env-injected-key"
+        cfg["routes"] = [{
+            "labels": ["cloud"], "model": "deepseek-flash", "provider": "deepseek",
+            "api_key": "explicit-route-key",
+        }]
+        self.assertEqual(parse_routes(cfg)[0].api_key, "explicit-route-key")
+
+    def test_local_route_never_picks_up_cloud_key(self):
+        cfg = _default_cfg()
+        cfg["providers"]["deepseek_api_key"] = "env-injected-key"
+        cfg["routes"] = [{
+            "labels": ["code"], "model": "coder7b-local", "api_key": "",
+        }]
+        self.assertIsNone(parse_routes(cfg)[0].api_key)
+
+    def test_cloud_route_without_any_key_stays_none(self):
+        cfg = _default_cfg()
+        cfg["providers"]["deepseek_api_key"] = ""
+        cfg["routes"] = [{
+            "labels": ["cloud"], "model": "deepseek-flash", "provider": "deepseek",
+        }]
+        self.assertIsNone(parse_routes(cfg)[0].api_key)
 
 
 class TestFallbackRouting(unittest.TestCase):

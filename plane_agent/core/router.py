@@ -78,11 +78,20 @@ def _positive_int(value) -> Optional[int]:
 
 
 def parse_routes(cfg: dict) -> list[Route]:
+    # NET-1 收口：云端 route 未显式写 api_key 时，回退到 providers.deepseek_api_key
+    # （由 DEEPSEEK_API_KEY 环境变量注入）。cli._cloud_probe 早有此回退，executor
+    # 路径此前没有，导致 route 配了 provider=deepseek 却 401。统一在此处补，避免
+    # 每个 executor 各写一遍。仅对云端 provider 生效，本地路由绝不拿云端 key。
+    cloud_key = str((cfg.get("providers") or {}).get("deepseek_api_key") or "").strip()
     routes: list[Route] = []
     for r in cfg.get("routes") or []:
         labels = [str(x).strip() for x in (r.get("labels") or []) if str(x).strip()]
         if not labels:
             continue
+        provider = (r.get("provider") or "").strip() or None
+        api_key = (r.get("api_key") or "").strip() or None
+        if provider and provider.casefold() == "deepseek" and not api_key:
+            api_key = cloud_key or None
         routes.append(
             Route(
                 labels=labels,
@@ -91,10 +100,9 @@ def parse_routes(cfg: dict) -> list[Route]:
                 enable_thinking=bool(r.get("enable_thinking", False)),
                 enable_tools=bool(r.get("enable_tools", False)),
                 max_tokens=_positive_int(r.get("max_tokens")),
-                # NET-1：api_key 允许环境变量占位符（由 _apply_env 注入），此处只做去空白。
                 base_url=(r.get("base_url") or "").strip() or None,
-                api_key=(r.get("api_key") or "").strip() or None,
-                provider=(r.get("provider") or "").strip() or None,
+                api_key=api_key,
+                provider=provider,
             )
         )
     return routes

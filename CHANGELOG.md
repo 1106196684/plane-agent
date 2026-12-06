@@ -1,5 +1,13 @@
 # 变更说明
 
+## v0.12.0 · 2026-12-06 · qwen3.5 本地启用 + deepseek 云端路由 + AGENTS.md 落盘
+
+- **AGENTS.md 落盘**：仓库根目录新增研发会话规则基线（5 条铁律 R1~R5、已知坑清单、机械检查清单、验收口径、提交规范、4 项待决策）。落盘前核实源码事实，落地后按实测修正 qwen3.5/deepseek 表述。
+- **qwen3.5-local 导入 Ollama**：从本地 `Qwen3.5-4B-Uncensored-HauhauCS-Aggressive_Q8_0.gguf` 导入（与 `hauhaucs-local` 共享 blob，不额外占盘）。architecture=qwen35、4.2B、Q8_0、ctx 16384，具备 tools/thinking/completion。真机验证纯聊天无 reasoning 泄漏、两轮工具调用通过。本地仅此一个 4B qwen3.5，非 9b。Modelfile 存 gitignored `state/ollama/qwen3.5-local.Modelfile`。
+- **deepseek 云端路由启用**：`config.json` 追加第三条 route（标签 `云端/deepseek/cloud/复杂推理` → `deepseek-flash`），日常默认路由不变。key 走 `DEEPSEEK_API_KEY` 环境变量、配置零明文。
+- **NET-1 收口修复**：`parse_routes()` 统一处理云端 route 未写 key 时回退 `providers.deepseek_api_key`——此前 executor 拿空 key 调云端 401，而 `cli._cloud_probe` 已有回退，两条路径不一致。新增 4 项回归测试（显式 key 优先、本地路由不拿云端 key、无 key 保持 None）。
+- **验证**：真机 `deepseek-flash` HTTP 200 + 内容回传 + 无 reasoning 泄漏；`resolve_context` 端到端确认 deepseek 标签取到 key、代码路由无 key 泄漏；`check_all` 六步全绿。
+
 ## v0.11.0 · 2026-12-05 · SIG 状态变动判据收口（SIG-1~4）
 
 按产品验收会话的 `SIG` 需求清单执行：把刷新判据从「数据变动」收紧为「工单状态集合变动」，消除"状态没动却自动刷新"（真机证据：agent 连写评论改 `updated_at` 后静默 30 秒仍刷看板）。
