@@ -1,6 +1,6 @@
 # GATE-2c 批交付说明（v0.14.1）
 
-> 基线：`46b73bc`（v0.14.0 GATE 批 + token/鉴权头修复）→ 本批 commit hash 提交后回填。
+> 基线：`46b73bc`（v0.14.0 GATE 批 + token/鉴权头修复）→ 本批 commit hash = 83de5ad。
 > 依据：产品会话《plane-agent 显存重复计算自锁修正批（GATE-2c）正式需求清单》。
 > 语域：技术术语直述。
 
