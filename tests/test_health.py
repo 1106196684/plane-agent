@@ -4,9 +4,11 @@
 """
 from __future__ import annotations
 
+import contextlib
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest.mock import patch
 
@@ -53,6 +55,30 @@ class TestHealth(unittest.TestCase):
         with patch("plane_agent.core.health.resources.sample_ram", return_value=(0, 0, False)):
             state, _ = probe_health(cfg)
         self.assertEqual(state, "空闲待命")
+
+    def test_auth_failure_is_independent_from_unreachable(self):
+        cfg = {"plane": {"base_url": "http://127.0.0.1:1", "api_token": "t"}}
+        err = urllib.error.HTTPError(
+            "http://127.0.0.1:1/api/v1/users/me/", 401, "Unauthorized", {}, None
+        )
+        with patch("urllib.request.urlopen", side_effect=err):
+            state, reason = probe_health(cfg)
+        self.assertEqual(state, "Plane 鉴权失败")
+        self.assertIn("401", reason)
+
+    def test_plane_probe_uses_x_api_key_header(self):
+        """变异体对照：把 health.py 的 x-api-key 改回 Bearer，本测试必须失败。"""
+        cfg = {"plane": {"base_url": "http://127.0.0.1:1", "api_token": "tok-123"}}
+        captured = {}
+
+        def fake_urlopen(req, timeout=None):
+            captured.update({k.lower(): v for k, v in req.header_items()})
+            return contextlib.nullcontext()
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            probe_health(cfg)
+        self.assertEqual(captured.get("x-api-key"), "tok-123")
+        self.assertNotIn("authorization", captured)
 
 
 if __name__ == "__main__":

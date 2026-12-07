@@ -402,13 +402,13 @@ class TestGATE3AuthState(unittest.TestCase):
 
         captured = {}
         def fake_urlopen(req, timeout):
-            captured["auth"] = req.headers.get("Authorization")
+            captured.update({k.lower(): v for k, v in req.header_items()})
             return MagicMock(__enter__=MagicMock(), __exit__=MagicMock())
         cfg = {"plane": {"base_url": "http://x", "api_token": "tok-abc"}, "llm": {}, "agent": {}}
         with patch("urllib.request.urlopen", side_effect=fake_urlopen), \
              patch("plane_agent.core.health.resources.sample_ram", return_value=(8000, 16000, True)):
             health.probe_health(cfg)
-        self.assertEqual(captured["auth"], "Bearer tok-abc")
+        self.assertEqual(captured.get("x-api-key"), "tok-abc")
 
 
 if __name__ == "__main__":

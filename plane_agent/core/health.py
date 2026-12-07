@@ -33,7 +33,9 @@ def probe_health(cfg: dict) -> tuple[str, str]:
         try:
             req = urllib.request.Request(base_url + "/api/v1/users/me/")
             if token:
-                req.add_header("Authorization", "Bearer " + token)
+                # Plane 自有 API 用 x-api-key，不是 Bearer；与 adapter/plane.py:62 同口径。
+                # Bearer 是给 OpenAI 兼容 LLM 端点用的，混用会恒 401。
+                req.add_header("x-api-key", token)
             with urllib.request.urlopen(req, timeout=5):
                 pass
         except urllib.error.HTTPError as exc:
