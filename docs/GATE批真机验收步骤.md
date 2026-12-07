@@ -6,46 +6,33 @@
 
 ---
 
-## 0. 实测状态快照
+## 0. 实测状态快照（2026-12-07 13:15 复核）
 
 | 项 | 实测值 | 判据 | 结论 |
 |---|---|---|---|
-| watch 进程 | PID 33596，启动 10:39:28 | 晚于改动 12-06 13:23 | 新代码已加载，**无需重启** |
-| `status` 命令 | 三行输出正常 | GATE-6 | 通过 |
+| watch 进程 | PID 18356，启动 13:14:41 | 计划任务 Running | 新代码已加载 |
+| `status` 命令 | 「空闲待命 \| 资源就绪，轮询中」 | GATE-6 | 通过 |
+| `health.txt` | 「空闲待命」 | 鉴权通过 | 通过 |
 | 生效阈值 | 显存 5120 / RAM 1024 | GATE-1 | 已生效 |
 | 当前显存 | 6924 MB | > 5120 | 可加载 |
 | 当前 RAM | 3787 MB | > 1024 | 可加载 |
 | 模型加载 | `ollama ps` 空 | 空闲即卸 | 符合预期 |
-| Plane API | `users/me/` → **401** | 应为 200 | **阻塞，见 §1** |
+| webhook | `127.0.0.1:8765` | GATE-5 | 已生效 |
+| Plane API | `x-api-key` → **200** | 鉴权通过 | 通过 |
 
 ---
 
-## 1. 前置阻塞项：Plane token 失效（401）
+## 1. 前置阻塞项：已修复（2026-12-07 13:15）
 
-**现象**：`python -m plane_agent.cli status` 第一行显示 `Plane 鉴权失败 | HTTP 401`。
+**原现象**：`status` 显示 `Plane 鉴权失败 | HTTP 401`。
 
-**原因**：Plane 容器 3 分钟前重建，config 中的 token 与当前实例不匹配。旧代码用错键名（`api_key`）从未真正鉴权，GATE-3 修正后首次暴露该问题——这是 GATE-3 的价值，不是新 bug。
+**根因（两处，已全部修复）**：
+1. Plane 容器刚重建，旧 token 失效 → 用户提供新 token，已写入 `config.json`（备份在 `state/config.bak/config.json.bak-TOKEN-*`）。
+2. **真凶**：`health.py` 健康探测用 `Authorization: Bearer` 头，而 Plane 自有 API 认 `x-api-key`（与 `adapter/plane.py:62` 同口径）。Bearer 是给 OpenAI 兼容 LLM 端点用的，混用恒 401——所以新旧 token 都会被误报。已改为 `x-api-key`，commit `064e9e1`，补了变异体测试（改回 Bearer 测试必红）。
 
-**修复步骤**：
+**验证结果**：`x-api-key` → HTTP 200；`status` 与 `health.txt` 均为「空闲待命」。
 
-1. Plane Web 界面 → 工作区设置 → API Tokens → 为 bot 成员重新生成 token。
-2. 二选一写入：
-   - 改 `config.json` 的 `plane.api_token`；或
-   - 设用户级环境变量 `PLANE_AGENT_TOKEN`（`watch_run.py` 启动时会注入）。
-3. **改完必须重启 watch**（见 §2），配置只在进程启动时读取。
-4. 脱敏验证（只打印状态码，不回显 token）：
-
-```bash
-cd F:/plane-agent && "C:/Users/11061/.workbuddy/binaries/python/versions/3.13.12/python.exe" -c "
-import json, urllib.request
-d=json.load(open('config.json',encoding='utf-8'))
-p=d['plane']; req=urllib.request.Request(p['base_url'].rstrip('/')+'/api/v1/users/me/')
-req.add_header('Authorization','Bearer '+p['api_token'])
-print(urllib.request.urlopen(req,timeout=5).status)
-"
-```
-
-预期输出 `200`。若仍 401，说明 token 未生效或复制有误。
+> 结论：前置条件已满足，可直接做 §3 验收。下面 §2 的重启命令保留供以后改配置时用。
 
 ---
 
