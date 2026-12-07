@@ -176,6 +176,38 @@ def _safe_loaded_vram_mb(cfg: dict) -> int:
         return 0
 
 
+# P1（STATUS-1）：defer 事件作为「当前原因」的时效窗口。超过窗口只当历史，不进状态行。
+DEFER_FRESH_WINDOW_SEC = 600
+# 时钟回拨容差：事件时间略晚于 now 仍视为新鲜，避免 NTP 校时把刚写的事件判成未来。
+_DEFER_FUTURE_TOLERANCE_SEC = 60
+
+
+def _defer_event_freshness(
+    event: dict | None, now: datetime | None = None,
+) -> tuple[bool, str | None]:
+    """返回 (事件是否在时效窗口内, 事件本地时间字符串)。
+
+    created_at 由 SQLite datetime('now') 写入，是 UTC；必须按 UTC 解析，
+    与本地时间直接比较会差 8 小时，导致全部事件被误判为未来而永不展示。
+    解析失败一律按过期处理：宁可不标历史原因，也不拿坏时间戳误导用户。
+
+    now 仅供测试注入，须为 aware datetime；生产不传取当前 UTC。
+    """
+    if not event:
+        return False, None
+    try:
+        raw = str(event.get("created_at") or "")[:19]
+        dt_utc = datetime.strptime(raw, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+    except (ValueError, TypeError):
+        return False, None
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    age = (now - dt_utc).total_seconds()
+    fresh = -_DEFER_FUTURE_TOLERANCE_SEC <= age <= DEFER_FRESH_WINDOW_SEC
+    return fresh, dt_utc.astimezone().strftime("%Y-%m-%d %H:%M:%S")
+
+
 def doctor(cfg: dict) -> None:
     plane = PlaneClient(
         cfg["plane"]["base_url"],
@@ -255,8 +287,18 @@ def doctor(cfg: dict) -> None:
     print(json.dumps(result, ensure_ascii=False, indent=2))
 
 
-def status(cfg: dict) -> None:
-    """GATE-6：三行内人话状态。不新建判定逻辑——只读 health.txt 与资源产出。"""
+def status(cfg: dict, *, now: datetime | None = None) -> None:
+    """GATE-6 + P1：三行内人话状态，不新建业务判定逻辑。
+
+    P1（STATUS-1）一致性口径：
+    - 第三行数字一律取「同一次实时采样」的裸显存/占用/净余量，不再从 defer 事件取；
+      旧事件 payload 缺 net_free_mb 会触发「事件裸显存 + 实时占用」的口径混用，
+      同屏出现「显存不足」与「净余量够」的矛盾即源于此。
+    - defer 事件只作第二行的历史标注，且必须在时效窗口内；过期不显示。
+    - created_at 是 UTC，按 UTC 解析后转本地时间展示，禁止与本地时间直接比较。
+
+    now 仅供测试注入；生产调用不传。
+    """
     from plane_agent.core.config import get_resource_gate
     from plane_agent.core.health import probe_health
     from plane_agent.core.state import StateStore
@@ -264,51 +306,40 @@ def status(cfg: dict) -> None:
     state, reason = probe_health(cfg)
     gate = get_resource_gate(cfg)
     store = StateStore(_data_dir(cfg) / "agent.db")
-    defer_events = store.events_by_kinds(("model_deferred_vram", "resource_defer"), limit=1)
+    defer_events = store.events_by_kinds(("model_deferred_vram",), limit=1)
     last_defer = defer_events[-1] if defer_events else None
+    fresh, event_local_time = _defer_event_freshness(last_defer, now=now)
 
-    # 显存数字：优先取最近一次 defer 事件，否则取实时采样。
-    # GATE-2c：同时展示 agent 已加载占用与判定净余量，便于对账自锁问题。
-    vram_free = None
-    owned_vram = 0
-    net_free = None
-    if last_defer:
-        try:
-            payload = json.loads(last_defer.get("payload") or "{}")
-            vram_free = payload.get("vram_free_mb")
-            owned_vram = int(payload.get("agent_loaded_vram_mb") or 0)
-            net_raw = payload.get("net_free_mb")
-            net_free = int(net_raw) if net_raw not in (None, "") else None
-        except (ValueError, TypeError):
-            pass
-    if vram_free is None:
-        snap = resources.take_snapshot(cfg)
-        vram_free = snap.vram_free_mb
-    if net_free is None:
-        try:
-            owned_vram = int(get_gateway(cfg).loaded_agent_vram_mb(cfg) or 0)
-        except Exception:  # noqa: BLE001 - 占用查询失败按 0
-            owned_vram = 0
-        if vram_free is not None:
-            net_free = int(vram_free) + owned_vram
+    # 同一次实时采样：三个数字来自同一时刻、同一口径，互不拼凑。
+    snap = resources.take_snapshot(cfg)
+    vram_free = snap.vram_free_mb
+    owned_vram = _safe_loaded_vram_mb(cfg)
+    net_free = (
+        int(vram_free) + owned_vram
+        if snap.available_vram and vram_free is not None
+        else None
+    )
 
-    # 第一行：状态 + 原因（区分显存让路 / RAM 不足 / 不可达 / 待命）。
+    # 第一行：实时健康状态（Plane / 模型 / RAM / 待命）。
     print(f"状态: {state} | {reason}")
-    if last_defer and last_defer.get("kind") == "model_deferred_vram":
+    # 第二行：仅时效窗口内的显存后置才标注，并明确写出「最近一次」与时间。
+    if fresh and last_defer:
         try:
             payload = json.loads(last_defer.get("payload") or "{}")
             print(
-                f"原因: 显存不足，模型未加载（让路给游戏）"
-                f" | 显存 {payload.get('vram_free_mb')}MB / 模型需 {payload.get('required_mb')}MB"
+                f"原因: 最近一次显存后置 {event_local_time}"
+                f"（当时裸显存 {payload.get('vram_free_mb')}MB"
+                f" / 需 {payload.get('required_mb')}MB）"
             )
         except (ValueError, TypeError):
-            pass
+            print(f"原因: {reason}")
     else:
         print(f"原因: {reason}")
+    # 第三行：实时资源三值，标签带「当前」与第二行的「当时」区分时间维度。
     print(
         f"阈值: 显存需 {gate['min_free_vram_mb']}MB"
         f" / RAM 门槛 {gate['min_free_ram_mb']}MB"
-        f" | 裸显存 {vram_free}MB + agent占用 {owned_vram}MB = 净 {net_free}MB"
+        f" | 当前裸显存 {vram_free}MB + agent占用 {owned_vram}MB = 净 {net_free}MB"
     )
 
 
