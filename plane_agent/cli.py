@@ -180,6 +180,10 @@ def _safe_loaded_vram_mb(cfg: dict) -> int:
 DEFER_FRESH_WINDOW_SEC = 600
 # 时钟回拨容差：事件时间略晚于 now 仍视为新鲜，避免 NTP 校时把刚写的事件判成未来。
 _DEFER_FUTURE_TOLERANCE_SEC = 60
+# LOCK-3：连续抢锁失败达到该次数后，INFO 升级为 WARNING，让沉默停摆可见。
+SKIP_WARN_THRESHOLD = 10
+# LOCK-1：陈旧锁超时阈值单一来源，_FileLock 默认值与 status 展示共用。
+LOCK_MAX_AGE_SEC = 900
 
 
 def _defer_event_freshness(
@@ -341,21 +345,106 @@ def status(cfg: dict, *, now: datetime | None = None) -> None:
         f" / RAM 门槛 {gate['min_free_ram_mb']}MB"
         f" | 当前裸显存 {vram_free}MB + agent占用 {owned_vram}MB = 净 {net_free}MB"
     )
+    # LOCK-3：锁状态行——复用 LOCK-1 的活性判定，不新建第二套口径。
+    lock_path = _data_dir(cfg) / "agent.lock"
+    lock_pid = _read_lock_pid(lock_path) if lock_path.exists() else None
+    if lock_pid is not None:
+        try:
+            lock_age = int(time.time() - lock_path.stat().st_mtime)
+        except OSError:  # 展示瞬间锁被释放：按 0 秒，不中断 status
+            lock_age = 0
+        alive = _pid_alive(lock_pid)
+        print(
+            f"锁: PID {lock_pid}（{'存活' if alive else '已退出，陈旧'}）"
+            f" | 锁龄 {lock_age}s / 超时 {LOCK_MAX_AGE_SEC}s"
+            f" | {'正常持有' if alive else '下轮自动接管'}"
+        )
+    else:
+        print("锁: 空闲（无有效持锁 PID）")
+
+
+# LOCK-1：锁活性校验。锁文件内容是持锁进程 PID；旧实现只看 mtime，
+# 进程被强杀/崩溃后残留锁会让整个系统沉默停摆至 max_age（默认 15 分钟）。
+def _read_lock_pid(path: Path) -> int | None:
+    """读锁内 PID；坏内容/无权限一律返回 None，按陈旧锁处理。"""
+    try:
+        pid = int(path.read_text(encoding="utf-8").strip())
+        return pid if pid > 0 else None
+    except (OSError, ValueError):
+        return None
+
+
+def _pid_alive(pid: int) -> bool:
+    """判断 PID 是否存活。查询失败保守按「存活」处理，避免误抢活锁造成双跑。
+
+    Windows 不可用 os.kill(pid, 0)：该调用会走 TerminateProcess(pid, 0)，
+    真的把目标进程结束掉。用 OpenProcess + GetExitCodeProcess 只读判定。
+    """
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            handle = kernel32.OpenProcess(0x1000, False, pid)  # QUERY_LIMITED_INFORMATION
+            if not handle:
+                # ERROR_ACCESS_DENIED=5：进程存在但无权限，保守当存活；
+                # 其余（含 INVALID_PARAMETER=87）视为不存在。
+                return ctypes.get_last_error() == 5
+            try:
+                code = ctypes.c_ulong()
+                ok = kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+                return bool(ok) and code.value == 259  # STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:  # noqa: BLE001
+            return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except OSError:  # 含 PermissionError：保守当存活
+        return True
 
 
 class _FileLock:
-    def __init__(self, path: Path, max_age: int = 900) -> None:
+    def __init__(self, path: Path, max_age: int = LOCK_MAX_AGE_SEC) -> None:
         self.path = path
         self.max_age = max_age
 
     def acquire(self) -> bool:
         try:
-            if self.path.exists() and time.time() - self.path.stat().st_mtime < self.max_age:
-                return False
+            if self.path.exists():
+                age = time.time() - self.path.stat().st_mtime
+                if age < self.max_age:
+                    pid = _read_lock_pid(self.path)
+                    if pid is not None and _pid_alive(pid):
+                        return False
+                    # 死 PID / 坏内容：陈旧锁，留痕后立即接管，不再干等超时。
+                    self._record_stale_lock(pid, age)
+                # 超时或陈旧：覆写接管。
             self.path.write_text(str(os.getpid()), encoding="utf-8")
             return True
         except OSError:
             return True
+
+    def _record_stale_lock(self, dead_pid: int | None, age: float) -> None:
+        """陈旧锁接管留痕；观测失败不得阻断接管（沿用 log_event 失败语义）。"""
+        try:
+            store = StateStore(self.path.parent / "agent.db")
+            try:
+                store.log_event("stale_lock_recovered", payload={
+                    "dead_pid": dead_pid if dead_pid is not None else "",
+                    "age_sec": round(age, 1),
+                    "max_age_sec": self.max_age,
+                    "new_pid": os.getpid(),
+                })
+            finally:
+                store.close()
+        except Exception:  # noqa: BLE001
+            logging.getLogger("plane-agent").warning("stale_lock_recovered 事件写入失败")
 
     def release(self) -> None:
         try:
@@ -400,15 +489,23 @@ def run_watch(
     file_lock = lock if lock is not None else _FileLock(_data_dir(cfg) / "agent.lock")
     run = runner if runner is not None else run_once
     log = logging.getLogger("plane-agent")
+    skip_streak = 0
     while True:
         got_token = sem.acquire(timeout=interval)
         if not file_lock.acquire():
-            log.info("另一个 worker 正在跑，本轮跳过")
+            skip_streak += 1
+            # LOCK-3：前 9 次保持 INFO，第 10 次起升级 WARNING——
+            # 死锁停摆最长 15 分钟，不能全程只有 INFO 沉默跳过。
+            if skip_streak >= SKIP_WARN_THRESHOLD:
+                log.warning("连续 %d 轮抢锁失败（持锁 PID 可能已退出），本轮跳过", skip_streak)
+            else:
+                log.info("另一个 worker 正在跑，本轮跳过")
             # 令牌原样归还：并发时 webhook 唤醒不丢；下一轮 acquire 会立即拿到。
             if got_token:
                 _release_token(sem)
             time.sleep(interval)
             continue
+        skip_streak = 0
         try:
             n = run(cfg)
             if n:

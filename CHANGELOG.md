@@ -1,5 +1,16 @@
 # 变更说明
 
+## v0.15.0 · 2026-12-07 · LOCK 批：残留锁阻塞根治（死锁活性校验 + 可观测性）
+
+按产品会话《任务工单停滞诊断：残留锁阻塞》根治清单执行。GROWTH-31 / GROWTH-24 停滞根因不是显存判据，而是 `state/agent.lock` 残留已退出进程 PID 6556，旧锁只看 mtime、不看持锁者存活，导致 15 分钟沉默停摆。
+
+- **恢复（已执行）**：停掉 13:47:45/47/51 重复拉起的三个 watch 进程（只留 16492），删除残留 `agent.lock`；13:56:01 日志确认 GROWTH-31 已领取、进度评论已建、状态转 AI Developing、命中 coder7b-local 代码路由。
+- **LOCK-1 锁活性校验**：`_FileLock.acquire()` 发现 fresh 锁时读锁内 PID 并校验存活（Windows 用 `OpenProcess`+`GetExitCodeProcess` 只读判定，**不用 `os.kill(pid,0)`**——该调用在 Windows 会真结束目标进程）；死 PID / 坏内容视为陈旧锁，写 `stale_lock_recovered` 事件后立即接管覆写，不再干等 900s。观测失败不阻断接管。`run_watch` 与 `once` 两个调用点共用同一实现，天然收口。
+- **LOCK-2 计划任务收敛（未落地，待管理员权限）**：`Plane Agent Watch` 当前 `RestartCount=999` / `RestartInterval=PT1M` / `ExecutionTimeLimit=PT0S`，是重复拉起与残留的高危土壤。`Set-ScheduledTask` 与 `Register-ScheduledTask -Xml` 均返回 `0x80070005 拒绝访问`（会话非管理员），按规则不重试。已保留 `LogonTrigger` 与 `MultipleInstances=IgnoreNew`；待管理员执行：`$t=Get-ScheduledTask 'Plane Agent Watch'; $s=$t.Settings; $s.RestartCount=1; $s.RestartInterval='PT5M'; $s.ExecutionTimeLimit='PT1H'; Set-ScheduledTask 'Plane Agent Watch' -Settings $s`。
+- **LOCK-3 可观测性**：`status` 新增第四行「锁: PID X（存活/已退出，陈旧）| 锁龄 / 超时 | 正常持有/下轮自动接管」，复用 LOCK-1 的 `_pid_alive`，超时阈值 `LOCK_MAX_AGE_SEC=900` 单一来源；`run_watch` 连续抢锁失败达 10 次时 INFO 升级 WARNING，消除沉默停摆。
+- **LOCK-4 一致性测试**：新增 11 项端到端用例（死 PID 立即接管、活锁不抢、超时接管、坏 PID、stale 事件、事件写入失败不阻断、status 三态锁行、连续跳过告警）。变异体对照：去掉 PID 活性校验 → 「死 PID 立即接管」用例立即变红（退化为等超时），代码自动还原。
+- **门禁**：九步全绿（495 单测 / 20 评测 / 9 prompt / 版本 0.15.0 / 凭据 0）。**注意**：新代码须重启 watch 才加载；LOCK-2 计划任务收敛须管理员权限，两项均待用户执行。
+
 ## v0.14.2 · 2026-12-07 · STATUS-1 status 数据源一致性批
 
 按验收会话 GATE-2c 验收意见第 5 节 P1 另出单。修复同屏出现「显存不足，模型未加载」与「净 6318MB（够）」的矛盾。

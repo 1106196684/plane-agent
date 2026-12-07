@@ -109,6 +109,7 @@
 | 资源阈值散落多份硬编码                | config/resources/health/worker 各一份 4096/2048    | GATE 批已收口：`get_resource_gate()` 单一来源，HEAD c2b9f5b       | 禁止 `gc.get("...", <硬编码>)` 第二份默认值                                     |
 | 健康探测凭据键名错 + 测试恒绿          | `health.py` 用 `api_key`，测试 mock 同错键           | GATE 批已修：统一 `plane.api_token`，401/403 独立状态，HEAD c2b9f5b | 测试 mock 必须用真实键名，且带变异体对照                                           |
 | status 事件/实时口径混用（STATUS-1）   | defer 事件裸显存 + 实时占用拼一行，同屏「不足」与「净够」矛盾 | v0.14.2 已修：三值同一次实时采样；defer 仅作 600s 内带时间的历史标注 | `created_at` 是 SQLite `datetime('now')` 的 UTC 值，按 UTC 解析；展示层测试用真实 dataclass 而非 MagicMock，防字段名拼错被掩盖 |
+| 残留锁沉默停摆（LOCK-1/3）             | 锁只看 mtime；持锁进程已退出仍干等 900s   | v0.15.0 已修：acquire 校验持锁 PID 存活，死 PID 写 stale 事件后立即接管；status 第四行显示锁状态，连续跳过 10 次升 WARNING | Windows 判存活用 `OpenProcess`+`GetExitCodeProcess`，禁止 `os.kill(pid,0)`（真会结束进程）；阈值单一来源 `LOCK_MAX_AGE_SEC` |
 
 ---
 
