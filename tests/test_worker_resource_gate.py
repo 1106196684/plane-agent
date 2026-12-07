@@ -72,6 +72,8 @@ def make_worker(cfg=None, plane=None, store=None):
     worker.gateway.model_ids.return_value = ["m1"]
     worker.gateway.local_endpoint.return_value = True
     worker.gateway.unload_agent_models.return_value = []
+    # GATE-2c：新接口默认返回 0，退化为裸 free 判，保持既有测试语义。
+    worker.gateway.loaded_agent_vram_mb.return_value = 0
     return worker, plane, store
 
 
@@ -340,10 +342,11 @@ class TestGATE2aVramBeforeLoad(unittest.TestCase):
         )
         self.assertTrue(decision.allowed)  # 新语义：gate 不再拦 VRAM
         # 变异体若把 vram_can_load 改成恒 True，下一行会失败：
-        can, required = __import__("plane_agent.core.resources", fromlist=["vram_can_load"]).vram_can_load(
+        can, required, net = __import__("plane_agent.core.resources", fromlist=["vram_can_load"]).vram_can_load(
             cfg, 4096, True
         )
         self.assertFalse(can)
+        self.assertEqual(net, 4096)
 
 
 class TestGATE2bUnloadByReason(unittest.TestCase):
@@ -409,6 +412,154 @@ class TestGATE3AuthState(unittest.TestCase):
              patch("plane_agent.core.health.resources.sample_ram", return_value=(8000, 16000, True)):
             health.probe_health(cfg)
         self.assertEqual(captured.get("x-api-key"), "tok-abc")
+
+
+class TestGATE2cNetFree(unittest.TestCase):
+    """GATE-2c：显存重复计算自锁修正——net_free = 裸 free + agent-owned 占用。"""
+
+    def test_loaded_model_self_lock_released(self):
+        """贪吃蛇场景：裸 1447 + 自身 5632 = 7079 >= 5120 → 继续加载，不后置。"""
+        worker, _, _ = make_worker()
+        with patch("plane_agent.core.worker.resources.sample_vram", return_value=(1447, 8192, True)), \
+             patch.object(worker.gateway, "loaded_agent_vram_mb", return_value=5632), \
+             patch.object(worker.gateway, "ensure_model", return_value=True) as ensure:
+            self.assertTrue(worker._ensure_model("reply", "coder7b-local", "i1"))
+            ensure.assert_called_once()
+
+    def test_loaded_game_pushed_to_critical_still_continues(self):
+        """已加载 + 游戏抢到临界：裸 692 + 自身 5632 = 6324 → 继续。"""
+        worker, _, _ = make_worker()
+        with patch("plane_agent.core.worker.resources.sample_vram", return_value=(692, 8192, True)), \
+             patch.object(worker.gateway, "loaded_agent_vram_mb", return_value=5632), \
+             patch.object(worker.gateway, "ensure_model", return_value=True):
+            self.assertTrue(worker._ensure_model("reply", "coder7b-local", "i1"))
+
+    def test_really_low_net_still_defers(self):
+        """真不够：裸 100 + 自身 1000 = 1100 < 5120 → 后置，不因加回而无限放行。"""
+        worker, _, store = make_worker()
+        with patch("plane_agent.core.worker.resources.sample_vram", return_value=(100, 8192, True)), \
+             patch.object(worker.gateway, "loaded_agent_vram_mb", return_value=1000), \
+             patch.object(worker.gateway, "ensure_model") as ensure:
+            with self.assertRaises(ModelDeferred) as ctx:
+                worker._ensure_model("reply", "coder7b-local", "i1")
+            ensure.assert_not_called()
+        self.assertEqual(ctx.exception.net_free_mb, 1100)
+        import json
+        ev = [e for e in store.events() if e["kind"] == "model_deferred_vram"][-1]
+        payload = json.loads(ev["payload"])
+        # store 把 payload 值统一转字符串（既有行为），按字符串口径断言。
+        self.assertEqual(payload["agent_loaded_vram_mb"], "1000")
+        self.assertEqual(payload["net_free_mb"], "1100")
+        self.assertEqual(payload["vram_free_mb"], "100")
+
+    def test_preflight_uses_same_net_free(self):
+        """preflight 同口径：裸 1447 + 自身 5632 不抛；裸 100 + 自身 1000 抛且零 Plane 写入。"""
+        worker, plane, _ = make_worker()
+        cfg_default = str(worker.cfg.get("llm", {}).get("default_model") or "")
+        with patch("plane_agent.core.worker.resources.sample_vram", return_value=(1447, 8192, True)), \
+             patch.object(worker.gateway, "loaded_agent_vram_mb", return_value=5632):
+            worker._assert_vram_for_issue("i1")  # 不抛
+        with patch("plane_agent.core.worker.resources.sample_vram", return_value=(100, 8192, True)), \
+             patch.object(worker.gateway, "loaded_agent_vram_mb", return_value=1000):
+            with self.assertRaises(ModelDeferred):
+                worker._assert_vram_for_issue("i1")
+        self.assertEqual(plane.patched, [])
+        self.assertEqual(plane.comments_added, [])
+
+    def test_unloaded_fallback_is_bare_free(self):
+        """未加载（owned=0）仍用裸 free：4096 < 5120 → 后置，保留游戏保护。"""
+        worker, _, _ = make_worker()
+        with patch("plane_agent.core.worker.resources.sample_vram", return_value=(4096, 8192, True)), \
+             patch.object(worker.gateway, "loaded_agent_vram_mb", return_value=0), \
+             patch.object(worker.gateway, "ensure_model") as ensure:
+            with self.assertRaises(ModelDeferred):
+                worker._ensure_model("handle", "coder7b-local", "i1")
+            ensure.assert_not_called()
+
+    def test_cloud_skips_vram_query_even_if_owned_probe_raises(self):
+        """云端模型免判：占用查询抛异常也不该被调用。"""
+        cfg = _default_cfg()
+        cfg["routes"] = [{
+            "labels": ["cloud"], "provider": "deepseek",
+            "base_url": "https://api.deepseek.com", "model": "deepseek-flash",
+        }]
+        worker, _, _ = make_worker(cfg)
+        with patch("plane_agent.core.worker.resources.sample_vram") as sample, \
+             patch.object(worker.gateway, "loaded_agent_vram_mb", side_effect=RuntimeError("boom")) as owned, \
+             patch.object(worker.gateway, "ensure_model", return_value=True):
+            self.assertTrue(worker._ensure_model("reply", "deepseek-flash", "i1"))
+            sample.assert_not_called()
+            owned.assert_not_called()
+
+    def test_owned_probe_failure_degrades_to_bare_free(self):
+        """占用查询失败按 0，不阻断：裸 6144 放行。"""
+        worker, _, _ = make_worker()
+        with patch("plane_agent.core.worker.resources.sample_vram", return_value=(6144, 8192, True)), \
+             patch.object(worker.gateway, "loaded_agent_vram_mb", side_effect=RuntimeError("boom")), \
+             patch.object(worker.gateway, "ensure_model", return_value=True) as ensure:
+            self.assertTrue(worker._ensure_model("handle", "coder7b-local", "i1"))
+            ensure.assert_called_once()
+
+    def test_vram_can_load_net_formula(self):
+        """纯函数口径：net=7079 放行；net=1100 拒绝；owned=0 退化裸 free。"""
+        from plane_agent.core import resources
+        cfg = _default_cfg()
+        can, _, net = resources.vram_can_load(cfg, 1447, True, agent_loaded_vram_mb=5632)
+        self.assertTrue(can)
+        self.assertEqual(net, 7079)
+        can, _, net = resources.vram_can_load(cfg, 100, True, agent_loaded_vram_mb=1000)
+        self.assertFalse(can)
+        self.assertEqual(net, 1100)
+        can, _, net = resources.vram_can_load(cfg, 4096, True)
+        self.assertFalse(can)
+        self.assertEqual(net, 4096)
+
+    def test_mutant_no_addback_would_fail(self):
+        """变异体对照 1：删掉加回（只留裸 free），已加载不后置用例必须失败。"""
+        from plane_agent.core import resources
+        cfg = _default_cfg()
+        # 变异体行为模拟：vram_can_load 忽略 agent_loaded_vram_mb
+        can_mutant, _, _ = resources.vram_can_load(cfg, 1447, True)  # 等价于删掉加回
+        self.assertFalse(can_mutant)  # 变异体会误判为不足 → 复现自锁
+        can_fixed, _, _ = resources.vram_can_load(cfg, 1447, True, agent_loaded_vram_mb=5632)
+        self.assertTrue(can_fixed)  # 修复后放行；若加回逻辑被删，此行红
+
+    def test_mutant_always_true_would_fail(self):
+        """变异体对照 2：判据恒 True，net=1100 用例必须失败。"""
+        from plane_agent.core import resources
+        cfg = _default_cfg()
+        can, _, net = resources.vram_can_load(cfg, 100, True, agent_loaded_vram_mb=1000)
+        self.assertFalse(can)  # 若被改成恒 True，此行红
+        self.assertEqual(net, 1100)
+
+
+class TestGATE2cGatewayVram(unittest.TestCase):
+    """GATE-2c：网关占用量接口——只累计 agent-owned，失败退化为 0。"""
+
+    def test_ollama_ps_parses_size_vram_agent_only(self):
+        from plane_agent.models import gateway_ollama as G
+        cfg = _default_cfg()
+        cfg["local_model"]["extra_agent_models"] = ["coder7b-local"]
+        with patch.object(G, "_get_json", return_value={"models": [
+            {"name": "coder7b-local:latest", "size_vram": 5472623000},
+            {"name": "game-helper-model", "size_vram": 9999999999},
+        ]}):
+            mb = G.OllamaGateway().loaded_agent_vram_mb(cfg)
+        self.assertEqual(mb, 5472623000 // (1024 * 1024))  # 只算 agent-owned
+
+    def test_ollama_ps_failure_returns_zero(self):
+        from plane_agent.models import gateway_ollama as G
+        with patch.object(G, "_get_json", side_effect=OSError("boom")):
+            self.assertEqual(G.OllamaGateway().loaded_agent_vram_mb(_default_cfg()), 0)
+
+    def test_lms_parses_size_agent_only(self):
+        from plane_agent.models.gateway_lms import _parse_loaded_vram
+        stdout = "MODEL STATE SIZE\ncoder7b-local running 5.2GiB\ngame-helper running 9GiB\n"
+        self.assertEqual(_parse_loaded_vram(stdout, ["coder7b-local"]), 5324)
+
+    def test_lms_unparseable_returns_zero(self):
+        from plane_agent.models.gateway_lms import _parse_loaded_vram
+        self.assertEqual(_parse_loaded_vram("coder7b-local running -", ["coder7b-local"]), 0)
 
 
 if __name__ == "__main__":

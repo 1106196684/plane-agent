@@ -20,6 +20,8 @@ class TestEnsureModelEvents(unittest.TestCase):
         # _ensure_model 只依赖 cfg / store，绕过 __init__ 避免触发 Plane 连接。
         self.worker = Worker.__new__(Worker)
         self.worker.cfg = _default_cfg()
+        # 本测试只锁 model_load 事件写入，不依赖真机显存；关闸门跳过 VRAM 判据。
+        self.worker.cfg["agent"]["resource_gate"]["enabled"] = False
         self.worker.store = MagicMock()
         self.worker.gateway = MagicMock()
 

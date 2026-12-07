@@ -1,5 +1,18 @@
 # 变更说明
 
+## v0.14.1 · 2026-12-07 · GATE-2c 显存重复计算自锁修正批
+
+按产品会话《GATE-2c 正式需求清单》执行。修复 v0.14.0 上线后贪吃蛇工单「模型已加载却因显存后置、永远跑不完」的自锁。
+
+- **根因**：GATE-2a 假设「加载前模型必未加载，裸 `vram_free` 即真实余量」。多轮路径（reflection / reply / 同工单多轮）下模型仍 keep_alive，裸 free 已扣掉自身占用；判据再拿它当「剩余不足」，同一份显存被重复计算 → 自锁。
+- **判定口径统一**：`resources.vram_can_load()` 新增 `agent_loaded_vram_mb` 入参，判据值改为 `net_free = 裸 vram_free + agent-owned 已加载占用`，返回三元组 `(can, required, net_free)`。加载前 owned=0 退化为裸 free 判，「显存不够就不加载、把显存让给游戏」完整保留；非 agent 占用禁止加回（否则 net_free 虚高误放行）。
+- **网关占用接口**：`ModelGateway` ABC 新增 `loaded_agent_vram_mb(cfg) -> int`；Ollama 解析 `/api/ps` 的 `size_vram`（字节→MB 向下取整），LMS 解析 `lms ps` 的 size token，均只累计 agent-owned 模型、每轮现查不缓存、查询失败返回 0。**LMS 真机未验**（`lms ps` 本机退出码 1，无有效样本）。
+- **worker 决策收口**：新增 `_vram_decision(path, model, issue_id)` 作为唯一判据点，`_assert_vram_for_issue` 与 `_ensure_model` 都调它，删除两处重复的采样+加回逻辑。`model_deferred_vram` 事件 payload 补 `agent_loaded_vram_mb` / `net_free_mb`；`ModelDeferred` 携带对账字段。云端模型免采样免加回，占用查询失败按 0 fail-open。
+- **规则与状态出口**：`AGENTS.md` 修订「禁止加回自身占用」旧规则，注明多轮假设失效；`doctor` / `status` 显存行展示「裸显存 + agent 占用 = 净余量」，可对账。
+- **测试**：新增 GATE-2c 专项测试（已加载不后置、临界继续、真不够仍后置、preflight 同口径、云端免判、占用查询失败降级、网关占用解析）+ 两个变异体对照（删加回 → 自锁用例红；判据恒 True → 真不够用例红）。九步门禁全绿。
+- **待定项（本批不改）**：`min_free_vram_mb=5120` 是按 coder7b 权重估算，实测 `/api/ps` 占用约 5220MB；裸 free 落在 5120~5220 区间时加载前判据可能误判「可加载」而 OOM。是否上调门槛另议。
+- **部署**：参数/代码变更后须重启 watch 进程才生效（config 只在进程启动时读取）。
+
 ## v0.14.0 · 2026-12-06 · GATE 闸门与可观测性批
 
 按产品会话《GATE 正式需求清单》执行，用户定参数：RAM 1024MB、VRAM 不足则后置任务不抢游戏显存、空闲即卸（省电优先）。`min_free_vram_mb=5120` / `idle_seconds=60` 按推荐值落地。

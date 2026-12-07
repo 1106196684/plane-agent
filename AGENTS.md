@@ -104,7 +104,8 @@
 | webhook payload 字段名        | 真实字段 `activity.actor.id`                     | 已确认                                                 | 以实测为准，不照抄方案初稿                                                      |
 | SSE token 两端一致             | 浏览器填错导致 403；`setx` 只对新进程生效                   | 已配通                                                 | 服务端 token 变更后必须重启 watch 进程，浏览器端同步                                  |
 | 手机/iPad 用不了 SSE            | `127.0.0.1` 指向设备自身                           | 本期不处理                                               | 不得记录为新 bug                                                         |
-| VRAM 判据时机错（自身占用后读）         | `evaluate_gate` 每轮开头判，模型可能仍 keep_alive    | GATE 批已收口：移到 `_ensure_model` 加载前，HEAD c2b9f5b          | 判据只在加载前判，裸 `vram_free`；禁止加回自身占用补偿                                  |
+| VRAM 判据时机错（自身占用后读）         | `evaluate_gate` 每轮开头判，模型可能仍 keep_alive    | GATE 批已收口：移到 `_ensure_model` 加载前，GATE-2c 修正判据值，HEAD 见 CHANGELOG | 判据值 = 裸 `vram_free` + agent-owned 已加载占用（net_free）；加载前 owned=0 退化为裸 free；非 agent 占用禁止加回 |
+| 显存重复计算自锁（已加载仍后置）            | 裸 free 已扣自身占用，判据又拿它当「剩余不足」          | GATE-2c 已修：net_free = 裸 free + agent-owned 占用         | 多轮路径模型仍 keep_alive，「加载前必未加载」假设不成立；禁止无条件用裸 free 判已加载场景       |
 | 资源阈值散落多份硬编码                | config/resources/health/worker 各一份 4096/2048    | GATE 批已收口：`get_resource_gate()` 单一来源，HEAD c2b9f5b       | 禁止 `gc.get("...", <硬编码>)` 第二份默认值                                     |
 | 健康探测凭据键名错 + 测试恒绿          | `health.py` 用 `api_key`，测试 mock 同错键           | GATE 批已修：统一 `plane.api_token`，401/403 独立状态，HEAD c2b9f5b | 测试 mock 必须用真实键名，且带变异体对照                                           |
 

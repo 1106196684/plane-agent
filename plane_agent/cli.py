@@ -168,6 +168,14 @@ def _gate_config_report(cfg: dict) -> dict:
     }
 
 
+def _safe_loaded_vram_mb(cfg: dict) -> int:
+    """GATE-2c：doctor/status 读占用量的防御包装，异常一律按 0，不阻断自检。"""
+    try:
+        return int(get_gateway(cfg).loaded_agent_vram_mb(cfg) or 0)
+    except Exception:  # noqa: BLE001
+        return 0
+
+
 def doctor(cfg: dict) -> None:
     plane = PlaneClient(
         cfg["plane"]["base_url"],
@@ -233,6 +241,14 @@ def doctor(cfg: dict) -> None:
             # GATE-1：打印当前生效阈值 + 隐式默认/显式配置标记，避免"不知道有门槛"。
             "gate_config": _gate_config_report(cfg),
             "loaded_agent_models": get_gateway(cfg).loaded_agent_models(cfg),
+            # GATE-2c：agent 已加载占用 + 判定净余量，供 trace/doctor 对账。
+            # int() 归一：占用查询异常/非整数返回值不得让 doctor 崩溃。
+            "agent_loaded_vram_mb": _safe_loaded_vram_mb(cfg),
+            "net_free_vram_mb": (
+                (snapshot.vram_free_mb or 0) + _safe_loaded_vram_mb(cfg)
+                if snapshot.vram_available and snapshot.vram_free_mb is not None
+                else None
+            ),
         },
         "projects": rows,
     }
@@ -252,16 +268,29 @@ def status(cfg: dict) -> None:
     last_defer = defer_events[-1] if defer_events else None
 
     # 显存数字：优先取最近一次 defer 事件，否则取实时采样。
+    # GATE-2c：同时展示 agent 已加载占用与判定净余量，便于对账自锁问题。
     vram_free = None
+    owned_vram = 0
+    net_free = None
     if last_defer:
         try:
             payload = json.loads(last_defer.get("payload") or "{}")
             vram_free = payload.get("vram_free_mb")
+            owned_vram = int(payload.get("agent_loaded_vram_mb") or 0)
+            net_raw = payload.get("net_free_mb")
+            net_free = int(net_raw) if net_raw not in (None, "") else None
         except (ValueError, TypeError):
             pass
     if vram_free is None:
         snap = resources.take_snapshot(cfg)
         vram_free = snap.vram_free_mb
+    if net_free is None:
+        try:
+            owned_vram = int(get_gateway(cfg).loaded_agent_vram_mb(cfg) or 0)
+        except Exception:  # noqa: BLE001 - 占用查询失败按 0
+            owned_vram = 0
+        if vram_free is not None:
+            net_free = int(vram_free) + owned_vram
 
     # 第一行：状态 + 原因（区分显存让路 / RAM 不足 / 不可达 / 待命）。
     print(f"状态: {state} | {reason}")
@@ -279,7 +308,7 @@ def status(cfg: dict) -> None:
     print(
         f"阈值: 显存需 {gate['min_free_vram_mb']}MB"
         f" / RAM 门槛 {gate['min_free_ram_mb']}MB"
-        f" | 当前显存 {vram_free}MB"
+        f" | 裸显存 {vram_free}MB + agent占用 {owned_vram}MB = 净 {net_free}MB"
     )
 
 

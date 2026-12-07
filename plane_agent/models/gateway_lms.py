@@ -82,6 +82,49 @@ _PS_NOISE = {
 }
 
 
+def _size_to_mb(token: str) -> int:
+    """把 lms ps 的 size token（如 `5.2GiB` / `4096MiB`）转 MB，失败返回 0。"""
+    match = re.fullmatch(r"(\d+(?:\.\d+)?)\s*([KMGT]i?)B?", token.strip(), re.I)
+    if not match:
+        return 0
+    value = float(match.group(1))
+    unit = match.group(2).upper().rstrip("I")
+    factor = {"K": 1 / 1024, "M": 1, "G": 1024, "T": 1024 * 1024}.get(unit, 0)
+    return int(value * factor)
+
+
+def _parse_loaded_vram(stdout: str, agent_ids: list[str]) -> int:
+    """GATE-2c：按行解析 lms ps，累计 agent-owned 行的 size 列（MB）。
+
+    与 _parse_loaded_identifiers 共用 token 化规则；size token 由 _PS_SIZE_RE
+    识别，只认同一行的第一个 size。格式无法解析或全无 size 时返回 0（退化为
+    裸 free 判），绝不 fallback 到 unload --all 或阻断 agent。
+    """
+    if not agent_ids:
+        return 0
+    total = 0
+    for raw in (stdout or "").splitlines():
+        line = raw.strip()
+        if not line or _PS_BORDER_RE.match(line):
+            continue
+        tokens = _PS_TOKEN_RE.findall(line)
+        size_mb = 0
+        for token in tokens:
+            if _PS_SIZE_RE.match(token):
+                size_mb = _size_to_mb(token)
+                break
+        if size_mb <= 0:
+            continue
+        if any(
+            _match_agent_model(token, agent_ids)
+            for token in tokens
+            if token.upper() not in _PS_NOISE and len(token) >= 4
+            and not token.isdigit() and not _PS_SIZE_RE.match(token)
+        ):
+            total += size_mb
+    return total
+
+
 def _parse_loaded_identifiers(stdout: str) -> list[str]:
     """从 lms ps 输出中抽取已加载模型 identifier（去重保序）。
 
@@ -240,6 +283,20 @@ class LmsGateway(ModelGateway):
 
     def loaded_agent_models(self, cfg: dict) -> list[str]:
         return loaded_agent_models(cfg)
+
+    def loaded_agent_vram_mb(self, cfg: dict) -> int:
+        """GATE-2c：lms ps 的 agent-owned 占用；lms 缺失/ps 失败返回 0。LMS 真机未验。"""
+        lms = find_lms(cfg)
+        if lms is None:
+            return 0
+        try:
+            proc = _lms_run(lms, ["ps"], timeout=60)
+            if proc.returncode != 0:
+                return 0
+            return _parse_loaded_vram(proc.stdout or "", agent_model_ids(cfg))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("读取 lms 显存占用失败: %s", type(exc).__name__)
+            return 0
 
     def unload_agent_models(self, cfg: dict, keep: str | None = None) -> list[str]:
         return unload_agent_models(cfg, keep=keep)

@@ -75,13 +75,18 @@ def _chat_keep_alive(base: str, model: str, keep_alive: str, timeout: int = 60) 
         return False
 
 
-def _loaded_names(base: str) -> list[str]:
+def _loaded_ps(base: str) -> list[dict]:
+    """/api/ps 原始条目；查询失败返回空列表，供 name / vram 两个消费方共用。"""
     try:
         data = _get_json(base + "/api/ps")
     except (urllib.error.URLError, urllib.error.HTTPError, OSError, ValueError) as exc:
         log.warning("Ollama /api/ps 失败: %s", type(exc).__name__)
         return []
-    return [str(m.get("name") or "") for m in (data.get("models") or []) if m.get("name")]
+    return [m for m in (data.get("models") or []) if isinstance(m, dict)]
+
+
+def _loaded_names(base: str) -> list[str]:
+    return [str(m.get("name") or "") for m in _loaded_ps(base) if m.get("name")]
 
 
 class OllamaGateway(ModelGateway):
@@ -112,6 +117,24 @@ class OllamaGateway(ModelGateway):
     def loaded_agent_models(self, cfg: dict) -> list[str]:
         ids = agent_model_ids(cfg)
         return [name for name in _loaded_names(_native_base(cfg)) if _match_agent_model(name, ids)]
+
+    def loaded_agent_vram_mb(self, cfg: dict) -> int:
+        """GATE-2c：/api/ps 的 size_vram（字节→MB 向下取整），只累计 agent-owned。"""
+        ids = agent_model_ids(cfg)
+        if not ids:
+            return 0
+        total_bytes = 0
+        for item in _loaded_ps(_native_base(cfg)):
+            name = str(item.get("name") or "")
+            if not name or not _match_agent_model(name, ids):
+                continue
+            try:
+                size = int(item.get("size_vram") or 0)
+            except (TypeError, ValueError):
+                continue
+            if size > 0:
+                total_bytes += size
+        return total_bytes // (1024 * 1024)
 
     def unload_agent_models(self, cfg: dict, keep: str | None = None) -> list[str]:
         lm_cfg = cfg.get("local_model", {})

@@ -44,9 +44,10 @@ class TestGateDecision(unittest.TestCase):
         )
         self.assertTrue(decision.allowed)  # 闸门只管 RAM，显存不足不在此拦
         # 同一快照在加载前判据必须拒绝（判据收口在 vram_can_load）。
-        can, threshold = R.vram_can_load(cfg, 1000, True)
+        can, threshold, net = R.vram_can_load(cfg, 1000, True)
         self.assertFalse(can)
         self.assertEqual(threshold, 5120)
+        self.assertEqual(net, 1000)  # GATE-2c：owned=0 时 net 退化为裸 free
 
     def test_vram_sample_failure_ram_only(self):
         cfg = gate_cfg(min_free_ram_mb=4096, require_free_seconds=0)
@@ -56,8 +57,9 @@ class TestGateDecision(unittest.TestCase):
         self.assertTrue(decision.allowed)
         self.assertIn("vram_unavailable", decision.reason)
         # 采样失败时加载前判据 fail-open。
-        can, _ = R.vram_can_load(cfg, None, False)
+        can, _, net = R.vram_can_load(cfg, None, False)
         self.assertTrue(can)
+        self.assertIsNone(net)
 
     def test_vram_sample_failure_but_ram_low_still_rejects(self):
         cfg = gate_cfg(min_free_ram_mb=4096, require_free_seconds=0)

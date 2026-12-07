@@ -26,6 +26,15 @@ class ModelGateway(ABC):
         """当前已加载、且属于 agent-owned 集合的模型。"""
 
     @abstractmethod
+    def loaded_agent_vram_mb(self, cfg: dict) -> int:
+        """GATE-2c：当前已加载的 agent-owned 模型占用显存（MB）。
+
+        只累计 agent-owned；非 agent 占用（游戏辅助模型等）不得计入，
+        否则 net_free 虚高会误放行。查询失败返回 0，不得阻断。
+        每轮现查，不缓存（keep_alive 会过期）。
+        """
+
+    @abstractmethod
     def unload_agent_models(self, cfg: dict, keep: str | None = None) -> list[str]:
         """定向卸载 agent-owned 模型，返回实际尝试卸载的标识。"""
 

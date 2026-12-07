@@ -235,23 +235,35 @@ def should_log_defer(state: GateState, cfg: dict, now: float) -> bool:
     return now - state.deferred_at >= cooldown
 
 
-def vram_can_load(cfg: dict, vram_free_mb: int | None, vram_available: bool) -> tuple[bool, int]:
-    """GATE-2a：加载前 VRAM 判据（单点收口，纯函数）。
+def vram_can_load(
+    cfg: dict, vram_free_mb: int | None, vram_available: bool, *,
+    agent_loaded_vram_mb: int = 0,
+) -> tuple[bool, int, int | None]:
+    """GATE-2a + 2c：VRAM 判据（单点收口，纯函数）。
+
+    GATE-2c 修正显存重复计算：判据值统一为
+        net_free = 裸 vram_free + agent-owned 已加载占用
+    可加载 ⇔ net_free >= 门槛。
+    - 目标模型未加载（agent_loaded_vram_mb=0）：退化为裸 free 判，
+      「显存不够就不加载、把显存让给游戏」的完整语义保留；
+    - 目标模型已加载（多轮 reflection/reply keep_alive）：裸 free 里
+      已扣掉自身占用，加回后得到「剔除自身后的真实外部余量」，
+      避免把同一份显存既算已花掉又算剩余不足 → 自锁。
 
     门槛 `min_free_vram_mb` = 模型权重 + 上下文 KV cache + 安全余量，
     即「加载完仍留得下工作空间」的总余量，不是单纯权重大小。
-    调用时机：worker._ensure_model 调 gateway.ensure_model 之前，此时模型尚未加载，
-    裸 `vram_free` 即真实余量，不加回自身占用、不做补偿。
+    注意：门槛数值按权重估算，实测占用可能更高（见 GATE-2c 交付说明待定项）。
 
     采样失败按 fail-open 放行（与 RAM 采样失败同口径），避免 agent 永久停摆。
-    返回 (是否可加载, 门槛 MB)。
+    返回 (是否可加载, 门槛 MB, net_free MB)；采样失败时 net_free 为 None。
     """
     from .config import get_resource_gate
 
     threshold = int(get_resource_gate(cfg)["min_free_vram_mb"])
     if not vram_available or vram_free_mb is None:
-        return True, threshold
-    return vram_free_mb >= threshold, threshold
+        return True, threshold, None
+    net_free = int(vram_free_mb) + max(0, int(agent_loaded_vram_mb or 0))
+    return net_free >= threshold, threshold, net_free
 
 
 def mark_defer_logged(state: GateState, now: float) -> GateState:
