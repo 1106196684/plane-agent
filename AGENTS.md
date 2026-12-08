@@ -110,6 +110,9 @@
 | 健康探测凭据键名错 + 测试恒绿          | `health.py` 用 `api_key`，测试 mock 同错键           | GATE 批已修：统一 `plane.api_token`，401/403 独立状态，HEAD c2b9f5b | 测试 mock 必须用真实键名，且带变异体对照                                           |
 | status 事件/实时口径混用（STATUS-1）   | defer 事件裸显存 + 实时占用拼一行，同屏「不足」与「净够」矛盾 | v0.14.2 已修：三值同一次实时采样；defer 仅作 600s 内带时间的历史标注 | `created_at` 是 SQLite `datetime('now')` 的 UTC 值，按 UTC 解析；展示层测试用真实 dataclass 而非 MagicMock，防字段名拼错被掩盖 |
 | 残留锁沉默停摆（LOCK-1/3）             | 锁只看 mtime；持锁进程已退出仍干等 900s   | v0.15.0 已修：acquire 校验持锁 PID 存活，死 PID 写 stale 事件后立即接管；status 第四行显示锁状态，连续跳过 10 次升 WARNING | Windows 判存活用 `OpenProcess`+`GetExitCodeProcess`，禁止 `os.kill(pid,0)`（真会结束进程）；阈值单一来源 `LOCK_MAX_AGE_SEC` |
+| 终态工单每轮白拉评论 / 429 沉默限流（API-1） | `_iter_bot_issues` 不过滤状态，`reply_to_comments` 无条件 `comments()`；429 被吞成 warning 后每轮重来 | v0.16.0 已修：终态 + updated_at 漂移判据复用处理循环口径；PlaneClient 类级 429 冷却，冷却期 comments() 返回空 | 429 实证是**全局**限流（5 工单均中），退避必须在 PlaneClient 类级——watch 每轮重建实例，实例级状态等于无退避；人工追评靠 updated_at 漂移保留，不能一刀切跳过终态 |
+| 代码类工单假完成（CODE-1/2）           | `missing_item` 只认「N 条/项/个」，不认「10关」；残缺 HTML 判完成 | v0.16.0 已修：计数单位加「关」且取命中最大值；`incomplete_artifact` 只在产出自称完整产物（围栏奇偶 / HTML 收尾）时判失败 | 「版/章/页」会让「网页版」误命中；`_expected_count` 取第一个会被「做一个…10关」的「一个」吃掉——必须取 max。纯自然语言方案不触发门禁，case-016 不回归 |
+| 元数据每轮全量拉取（API-2/3）           | `labels()`/`states()` 每轮 API；空闲期仍 15s 轮询 | v0.16.0 已修：labels 类级 300s TTL；连续 N 轮无活切 60s 间隔，webhook/有活立即恢复 | `states()` 禁止缓存——状态流转写完要回读权威值，缓存旧 ID 会让目标解析失效；Plane v1.5.1 对 `updated_at__gte` 静默忽略（实测），issues 增量不可接 |
 
 ---
 

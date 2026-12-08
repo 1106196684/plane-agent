@@ -484,14 +484,22 @@ def run_watch(
 
     WH-2 令牌语义：acquire(timeout=interval) 拿令牌 → lock.acquire() 竞争文件锁 →
     成功才跑 run_once。拿不到锁时把令牌还回去，并独立 sleep 退避，既不丢唤醒也不空转。
+
+    API-3 空闲拉长：连续 idle_threshold 轮无处理后，等待间隔切到 idle_interval；
+    webhook 令牌仍会提前唤醒（acquire 拿到令牌立即返回），有活时立即恢复基础 interval。
     """
     sem = wakeup_sem if wakeup_sem is not None else threading.BoundedSemaphore(1)
     file_lock = lock if lock is not None else _FileLock(_data_dir(cfg) / "agent.lock")
     run = runner if runner is not None else run_once
     log = logging.getLogger("plane-agent")
     skip_streak = 0
+    idle_streak = 0
+    agent_cfg = cfg.get("agent") or {}
+    idle_interval = max(interval, int(agent_cfg.get("idle_poll_seconds", 60)))
+    idle_threshold = max(1, int(agent_cfg.get("idle_poll_after_rounds", 4)))
+    wait_sec = interval
     while True:
-        got_token = sem.acquire(timeout=interval)
+        got_token = sem.acquire(timeout=wait_sec)
         if not file_lock.acquire():
             skip_streak += 1
             # LOCK-3：前 9 次保持 INFO，第 10 次起升级 WARNING——
@@ -503,17 +511,25 @@ def run_watch(
             # 令牌原样归还：并发时 webhook 唤醒不丢；下一轮 acquire 会立即拿到。
             if got_token:
                 _release_token(sem)
-            time.sleep(interval)
+            time.sleep(wait_sec)
             continue
         skip_streak = 0
+        # webhook 显式唤醒视为「可能有活」，立刻用基础间隔检查，不继承空闲拉长。
+        if got_token:
+            idle_streak = 0
         try:
             n = run(cfg)
             if n:
                 log.info("本轮处理 %d 条", n)
+                idle_streak = 0
+            else:
+                idle_streak += 1
         except Exception as exc:  # noqa: BLE001
             log.error("轮询异常: %s", exc)
+            idle_streak = 0  # 异常时保守用基础间隔，避免故障被空闲拉长掩盖
         finally:
             file_lock.release()
+        wait_sec = idle_interval if idle_streak >= idle_threshold else interval
 
 
 def main(argv: list[str] | None = None) -> None:

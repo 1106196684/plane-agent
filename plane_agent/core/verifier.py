@@ -14,6 +14,9 @@ from dataclasses import dataclass
 ALLOWED_CODES = {
     "too_short", "missing_item", "format_mismatch", "forbidden_meta",
     "unresolved_placeholder", "forbidden_clarification",
+    # CODE-1：代码/网页类产出自称完整产物却残缺（代码块未闭合 / HTML 无收尾标签）
+    # → 判未交付，避免"烂尾 HTML 判已完成"。
+    "incomplete_artifact",
     # SEQ-4：时效任务 0 次 web_search 却写了来源引用 → 只标记供人工复核，不判失败。
     "missing_search_evidence",
     # SM-2：无联网能力的 default 路径产出纯"无法核实/需要检索关键词"元陈述 → 未交付。
@@ -40,7 +43,10 @@ class Finding:
 _CN_DIGITS = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
               "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
 _COUNT_RE = re.compile(
-    r"(?:请|要求|需要|给出|列出|提供|输出)?\s*([一二三四五六七八九十\d]+)\s*(?:条|项|个|点|组)"
+    # CODE-2：加「关」——真机 GROWTH-31 描述"要求有10关"，旧口径不认，
+    # 产出只给 3 关也判合格。只加「关」：加「版/章/页」会让"网页版"误命中，
+    # 数字被吃成 1（实测回归）。单位扩展必须有真实需求支撑，不臆测。
+    r"(?:请|要求|需要|给出|列出|提供|输出|有)?\s*([一二三四五六七八九十\d]+)\s*(?:条|项|个|点|组|关)"
 )
 # 产出里的列表项（有序/无序）
 # 支持行首列表符号，也支持同一行内多个「第X条/项/点」（评测 fixture 常见）
@@ -124,19 +130,49 @@ def _has_substantive_delivery(text: str) -> bool:
     return len(re.sub(r"\s", "", "\n".join(kept))) >= 20
 
 
+# CODE-1：产物完整性。只认明确的"完整产物声明"信号，避免把自然语言描述
+# （case-016「脚本使用 requests 抓取…」）误判成残缺代码。
+_FENCE_RE = re.compile(r"^\s*```(\w*)", re.M)
+_HTML_OPEN_RE = re.compile(r"<!doctype\s+html|<html\b", re.I)
+_HTML_CLOSE_RE = re.compile(r"</html\s*>", re.I)
+
+
+def _incomplete_artifact(text: str) -> tuple[bool, str]:
+    """代码/网页类产出的最小可运行性门禁；返回 (是否残缺, 说明)。
+
+    判据（全部为确定性字符串/计数，不调 LLM）：
+    - 有 ``` 围栏但数量为奇数 → 代码块未闭合（典型烂尾截断）；
+    - 有 HTML 文档声明/<html> 开标签却无 </html> 收尾 → 烂尾 HTML；
+    - 都没命中 → 不判（纯自然语言方案、片段示例都不受约束）。
+    这样 case-016 的纯描述产出不会被误判，GROWTH-31 式烂尾会被拦。
+    """
+    fences = len(_FENCE_RE.findall(text))
+    if fences % 2 == 1:
+        return True, f"代码块围栏 {fences} 个（奇数），末尾未闭合，疑似截断"
+    if _HTML_OPEN_RE.search(text) and not _HTML_CLOSE_RE.search(text):
+        return True, "产出声明了 HTML 文档（<!DOCTYPE html>/<html>）却没有 </html> 收尾"
+    return False, ""
+
+
 def _expected_count(desc: str) -> int | None:
-    """从描述里抽"要 N 条"的期望条数；没写返回 None。"""
+    """从描述里抽"要 N 条/项/关"的期望数；没写返回 None。
+
+    CODE-2：取所有命中里的最大值，而非第一个。真机 GROWTH-31 描述
+    "做一个网页版贪吃蛇…要求有10关"——"做一个"的"一个"先命中会返回 1，
+    把真正的验收口径 10 关吃掉。期望数语义上取最大明确值最安全。
+    """
+    values: list[int] = []
     for m in _COUNT_RE.finditer(desc):
         token = m.group(1)
         if token.isdigit():
-            return int(token)
-        if token in _CN_DIGITS:
-            return _CN_DIGITS[token]
-        if token.startswith("十"):
-            return 10 + _CN_DIGITS.get(token[1:], 0)
-        if token.endswith("十"):
-            return _CN_DIGITS.get(token[0], 1) * 10
-    return None
+            values.append(int(token))
+        elif token in _CN_DIGITS:
+            values.append(_CN_DIGITS[token])
+        elif token.startswith("十"):
+            values.append(10 + _CN_DIGITS.get(token[1:], 0))
+        elif token.endswith("十"):
+            values.append(_CN_DIGITS.get(token[0], 1) * 10)
+    return max(values) if values else None
 
 
 def verify_output(
@@ -175,6 +211,17 @@ def verify_output(
                 "missing_item", f"工单要求 {expected} 条，产出只给了 {actual} 条。",
                 f"实际 {actual} 条，期望 {expected} 条",
             ))
+
+    # 2b) CODE-1：代码/网页类产物完整性——自称完整产物却残缺，判未交付。
+    #     不依赖 route_kind：纯文本方案（无 ``` / 无 <html>）不触发，
+    #     只有明确声明了产物形态的产出才受约束（case-016 不受影响）。
+    incomplete, detail = _incomplete_artifact(text)
+    if incomplete:
+        findings.append(Finding(
+            "incomplete_artifact",
+            "产出是残缺的代码/网页产物（未闭合或未收尾），不能作为可运行交付物。",
+            detail,
+        ))
 
     # 3) 格式不符：描述明确禁止 markdown 代码块，产出却含 ```
     if ("不要代码块" in desc or "不要用代码块" in desc or "不要 markdown" in desc.lower()) and "```" in text:
@@ -261,6 +308,14 @@ def findings_to_feedback(findings: list[Finding]) -> str:
     ]
     for i, f in enumerate(findings, 1):
         lines.append(f"{i}. [{f.code}] {f.detail}（{f.evidence}）")
+    # CODE-1：残缺产物给定向"补完整"指令——小模型容易只补文字说明而不闭合代码。
+    if any(f.code == "incomplete_artifact" for f in findings):
+        lines.append(
+            "关于 [incomplete_artifact]：你给出的代码/网页产物是残缺的，"
+            "请把完整可运行产物一次性写全——代码块必须有成对的 ``` 围栏，"
+            "HTML 页面必须包含 <html>…</html>（含 </html> 收尾）。"
+            "禁止用「（此处省略）」「后续同上」等占位替代缺失部分。"
+        )
     # ISSUE-18：弃答类 finding 给一条定向的"直接交付"指令，
     # 否则修正轮可能只在原弃答文本上改措辞，仍然不产出正文。
     if any(f.code == "forbidden_clarification" for f in findings):

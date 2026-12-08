@@ -18,6 +18,16 @@ from typing import Any, Optional
 # 支持的 Plane 版本范围。adapter 里所有端点按此版本编写。
 SUPPORTED_PLANE_VERSIONS = ("1.5",)
 
+# API-2：标签元数据缓存（类级跨轮，TTL 秒）。只在 labels() 使用；
+# states() 是状态流转的权威读，禁止缓存。测试可通过 clear_label_cache() 重置。
+LABEL_TTL_SEC = 300
+_LABEL_CACHE: dict[str, tuple[float, list[dict]]] = {}
+
+
+def clear_label_cache() -> None:
+    """测试与配置变更时清空标签缓存。"""
+    _LABEL_CACHE.clear()
+
 
 class PlaneError(RuntimeError):
     """Plane API 调用失败，带 HTTP 状态码与提示。"""
@@ -29,7 +39,47 @@ class PlaneError(RuntimeError):
 
 
 class PlaneClient:
-    """Minimal paginating client for Plane's v1 API."""
+    """Minimal paginating client for Plane's v1 API.
+
+    API-1 限流冷却：真机 429 实证集中在 comments() 拉取、且分散在多个工单
+    （全局限流，非单工单死循环）。冷却状态放在**类级**，因为 watch 每轮
+    run_once() 都新建 PlaneClient 实例——实例级状态每轮重置等于没有退避。
+    冷却期内 comments() 直接返回 []：不发请求、不刷 warning、不中断工单
+    处理链路（projects/states/issues 不受限），下一轮自然恢复。
+    """
+
+    # 类级冷却状态：同一进程跨轮共享；指数退避 30s→60s→120s→240s→300s 封顶。
+    _rate_limit_until: float = 0.0
+    _rate_limit_streak: int = 0
+    _rate_limit_skips: int = 0
+    _RATE_BASE_SEC = 30
+    _RATE_CAP_SEC = 300
+
+    @classmethod
+    def reset_rate_limit(cls) -> None:
+        """测试隔离用：清空跨轮冷却状态。"""
+        cls._rate_limit_until = 0.0
+        cls._rate_limit_streak = 0
+        cls._rate_limit_skips = 0
+
+    @classmethod
+    def rate_limit_status(cls) -> dict:
+        """可观测性出口：status/日志可读，不改判定。"""
+        return {
+            "cooling": time.monotonic() < cls._rate_limit_until,
+            "streak": cls._rate_limit_streak,
+            "skips": cls._rate_limit_skips,
+            "remaining_sec": max(0, int(cls._rate_limit_until - time.monotonic())),
+        }
+
+    @classmethod
+    def _enter_rate_limit(cls) -> None:
+        cls._rate_limit_streak += 1
+        wait = min(
+            cls._RATE_BASE_SEC * (2 ** min(cls._rate_limit_streak - 1, 4)),
+            cls._RATE_CAP_SEC,
+        )
+        cls._rate_limit_until = time.monotonic() + wait
 
     def __init__(
         self,
@@ -80,10 +130,14 @@ class PlaneClient:
                         time.sleep(wait)
                         continue
                     # 有 429 但没有可解析的 Retry-After：不盲目重试
+                    type(self)._enter_rate_limit()
                     raise PlaneError(
                         f"HTTP 429 {method} {path} :: 触发限流但未提供 Retry-After，请稍后重试",
                         status=429,
                     ) from None
+                if exc.code == 429:
+                    # Retry-After 重试后仍 429：升级冷却，避免每轮反复打 API。
+                    type(self)._enter_rate_limit()
                 detail = exc.read().decode("utf-8", "replace")[:500]
                 hint = ""
                 if exc.code in (403, 404) and ("not valid" in detail or "permission" in detail.lower()):
@@ -133,8 +187,16 @@ class PlaneClient:
     # ---- labels ----
 
     def labels(self, project_id: str) -> list[dict]:
+        # API-2：标签是低频元数据，类级 TTL 缓存跨轮生效（worker 每轮重建实例）。
+        # states() 不缓存——状态流转写完要回读权威值，缓存旧 ID 会让目标解析失效。
+        now = time.monotonic()
+        cached = _LABEL_CACHE.get(project_id)
+        if cached and now - cached[0] < LABEL_TTL_SEC:
+            return list(cached[1])
         data = self._call("GET", f"/api/v1/workspaces/{self.slug}/projects/{project_id}/labels/")
-        return data.get("results", [])
+        items = data.get("results", [])
+        _LABEL_CACHE[project_id] = (now, items)
+        return list(items)
 
     # ---- issues ----
 
@@ -158,6 +220,11 @@ class PlaneClient:
     # ---- comments ----
 
     def comments(self, project_id: str, issue_id: str) -> list[dict]:
+        # API-1：限流冷却期内不发请求。返回 [] 让调用方走「无新评论」的正常分支，
+        # 不产生 warning、不中断工单处理；冷却到期后自然恢复。
+        if time.monotonic() < type(self)._rate_limit_until:
+            type(self)._rate_limit_skips += 1
+            return []
         return self._paginate(
             f"/api/v1/workspaces/{self.slug}/projects/{project_id}/issues/{issue_id}/comments/",
             limit=200,

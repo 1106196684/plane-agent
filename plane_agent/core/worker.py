@@ -1743,6 +1743,22 @@ class Worker:
                 continue
             yield issue
 
+    def _terminal_for_reply(self, issue: dict, group_by_state: dict) -> bool:
+        """API-1：回复循环是否跳过该工单的评论拉取。
+
+        终态（completed/cancelled）且用户没动过 → 跳过，省掉每轮一次 comments()。
+        用户改过（updated_at 相对本地 seen_updated_at 漂移）→ 不跳，保留在 Done
+        工单上追加评论仍被回应的语义，判据与处理循环 RT-3 完全一致。
+        group_by_state 由 run_once 本轮 states() 产出，与处理循环共用同一份。
+        """
+        state_group = group_by_state.get(issue.get("state"))
+        if state_group not in {"completed", "cancelled"}:
+            return False
+        entry = self.store.get_issue(issue["id"]) or {}
+        seen = entry.get("seen_updated_at") or ""
+        fresh = issue.get("updated_at") or ""
+        return not (seen and fresh and fresh != seen)
+
     def _emit_notice(
         self, stage: str, level: str, title: str, detail: str, issue_id: str
     ) -> None:
@@ -1939,6 +1955,12 @@ class Worker:
 
             if self.agent_cfg.get("reply_comments", True):
                 for issue in self._iter_bot_issues(project_issues):
+                    # API-1：终态工单不再每轮拉评论（Done 工单无新评论仍发 comments() 是
+                    # 429 的主要来源）。复用处理循环同一套 state_group 口径，不新造判据。
+                    # 人工追评语义保留：工单 updated_at 相对本地水位漂移（有人改了工单）
+                    # 时仍拉一次——与处理循环 RT-3「用户改稿重新处理」判据同源。
+                    if self._terminal_for_reply(issue, group_by_state):
+                        continue
                     try:
                         if self.reply_to_comments(project, issue):
                             handled += 1
