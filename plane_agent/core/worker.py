@@ -625,7 +625,7 @@ class Worker:
         返回 (最终产出, 是否通过)。二次仍失败返回 False，由调用方走失败路径。
         不采信模型自称完成，只认 verify_output 的确定性结果。
         """
-        from .verifier import findings_to_feedback, verify_output
+        from .verifier import findings_to_feedback, verify_output, verify_observability
         from ..models import providers
 
         rounds = max(0, int(self.agent_cfg.get("reflection_rounds", 1)))
@@ -634,7 +634,11 @@ class Worker:
             return output, True  # 设 0 完全退回旧行为
 
         findings = verify_output(issue, output, **self._verify_kwargs(ctx, has_search))
-        def log_verify(findings_list, stage: str, abstained: bool = False) -> None:
+
+        def log_verify(
+            findings_list, stage: str, abstained: bool = False,
+            *, observed_output: str | None = None,
+        ) -> None:
             # Finding 对象与本模块的异常路径字符串都能记：只取 code 字段。
             codes = [getattr(f, "code", f) for f in findings_list]
             payload = {
@@ -644,6 +648,11 @@ class Worker:
                 "model": ctx.model or "",
                 "prompt_ver": prompt_ver,
             }
+            # B-1：判据可观测字段走同一出口。二次校验必须传 revised，
+            # 否则事件里记录的还是修正前 output，无法对账「判据为什么没命中」。
+            payload.update(verify_observability(
+                issue, output if observed_output is None else observed_output,
+            ))
             # TRUST-2：仅弃答（校验未通过）路径标 abstained，供后续统计弃答率。
             if abstained:
                 payload["abstained"] = True
@@ -698,7 +707,10 @@ class Worker:
             return output, False
 
         findings2 = verify_output(issue, revised, **self._verify_kwargs(ctx, has_search))
-        log_verify(findings2, "after_reflection", abstained=bool(findings2))
+        log_verify(
+            findings2, "after_reflection", abstained=bool(findings2),
+            observed_output=revised,
+        )
         if findings2:
             return revised, False  # 二次仍失败 → 交回人类，不采信自称完成
         return revised, True

@@ -228,7 +228,7 @@ routes:
     prompt: "research"
     enable_thinking: false
     enable_tools: true      # 调研路由允许联网搜索（需配对应 provider 的 key）
-    max_tokens: 6000        # MAX-1：research 路由预算；code 路线保持全局 1600
+    max_tokens: 6000        # MAX-1：research 路由预算
     # NET-1 云端示例（取消注释即生效，key 走 DEEPSEEK_API_KEY 环境变量）：
     # provider: "deepseek"
     # base_url: "https://api.deepseek.com"
@@ -236,3 +236,4 @@ routes:
   - labels: ["代码", "code", "coding"]
     model: "qwen2.5-coder-7b-instruct"
     prompt: "code"
+    max_tokens: 6000        # B-3：code 路线实测 1600 写不完（1600→3200 正文为 0）；6000 可收尾

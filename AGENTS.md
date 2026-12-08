@@ -113,6 +113,8 @@
 | 终态工单每轮白拉评论 / 429 沉默限流（API-1） | `_iter_bot_issues` 不过滤状态，`reply_to_comments` 无条件 `comments()`；429 被吞成 warning 后每轮重来 | v0.16.0 已修：终态 + updated_at 漂移判据复用处理循环口径；PlaneClient 类级 429 冷却，冷却期 comments() 返回空 | 429 实证是**全局**限流（5 工单均中），退避必须在 PlaneClient 类级——watch 每轮重建实例，实例级状态等于无退避；人工追评靠 updated_at 漂移保留，不能一刀切跳过终态 |
 | 代码类工单假完成（CODE-1/2）           | `missing_item` 只认「N 条/项/个」，不认「10关」；残缺 HTML 判完成 | v0.16.0 已修：计数单位加「关」且取命中最大值；`incomplete_artifact` 只在产出自称完整产物（围栏奇偶 / HTML 收尾）时判失败 | 「版/章/页」会让「网页版」误命中；`_expected_count` 取第一个会被「做一个…10关」的「一个」吃掉——必须取 max。纯自然语言方案不触发门禁，case-016 不回归 |
 | 元数据每轮全量拉取（API-2/3）           | `labels()`/`states()` 每轮 API；空闲期仍 15s 轮询 | v0.16.0 已修：labels 类级 300s TTL；连续 N 轮无活切 60s 间隔，webhook/有活立即恢复 | `states()` 禁止缓存——状态流转写完要回读权威值，缓存旧 ID 会让目标解析失效；Plane v1.5.1 对 `updated_at__gte` 静默忽略（实测），issues 增量不可接 |
+| verify 事件无判据现场（B-1）            | 15/15 条 `codes=[]`，无法判断判据是否部署、为何没命中 | v0.17.0 已修：`verify_observability()` 与 `verify_output` 共用判据量；事件带 6 个可观测字段，二次校验记 `revised` | 根因是判据未部署（事件最晚 12-07，v0.16.0 12-08 19:19 才提交），不是判据缺失；不得据错误诊断加强判据，避免误拦手写合格产出 |
+| 代码路由吃全局 1600 预算（B-3）         | 代码工单物理性写不完，`completion=353` vs `output_len=1037` | v0.17.0 已修：代码路由显式 `max_tokens=6000`，模板同步 | 全局 `llm.max_tokens` 不动，调研/云端路由不受影响；1600→3200 正文为 0（混合思考模型实测） |
 
 ---
 

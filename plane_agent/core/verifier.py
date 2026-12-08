@@ -175,6 +175,26 @@ def _expected_count(desc: str) -> int | None:
     return max(values) if values else None
 
 
+def verify_observability(issue: dict, output: str, *, desc: str | None = None) -> dict:
+    """verify 判据的可观测快照，与 verify_output 共用同一组判据量。
+
+    B-1：让「判据为什么没命中」在 verify 事件里直接可读，不再依赖离线复现。
+    只暴露 verify_output 已经在用的量，不改判据语义、不新开事件类型。
+    传入 desc 可避免与 verify_output 重复解析同一 issue 描述。
+    """
+    text = output or ""
+    if desc is None:
+        desc = _description(issue)
+    return {
+        "output_len": len(text),
+        "output_head": text[:200],
+        "expected_count": _expected_count(desc),
+        "actual_items": len(_LIST_ITEM_RE.findall(text)),
+        "has_fence": bool(_FENCE_RE.search(text)),
+        "has_pending": "待确认" in text,
+    }
+
+
 def verify_output(
     issue: dict, output: str, *, has_search_capability: bool = True,
     source_urls: list[str] | None = None,
@@ -193,6 +213,9 @@ def verify_output(
     text = output or ""
     compact = re.sub(r"\s", "", text)
     desc = _description(issue)
+    # B-1：判据量与可观测快照单一来源——verify_output 直接消费同一份计算结果，
+    # 不再在可观测出口重复实现一遍计数，避免两处口径漂移。
+    obs = verify_observability(issue, output, desc=desc)
 
     # 1) 过短：去掉待确认行后不足 20 字
     body = "\n".join(ln for ln in text.splitlines() if "待确认" not in ln)
@@ -203,9 +226,9 @@ def verify_output(
         ))
 
     # 2) 条数不足：描述要求 N 条，产出列表项 < N
-    expected = _expected_count(desc)
+    expected = obs["expected_count"]
     if expected and expected >= 2:
-        actual = len(_LIST_ITEM_RE.findall(text))
+        actual = obs["actual_items"]
         if actual < expected:
             findings.append(Finding(
                 "missing_item", f"工单要求 {expected} 条，产出只给了 {actual} 条。",
