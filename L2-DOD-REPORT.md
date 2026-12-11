@@ -10,7 +10,7 @@
 - `plane_agent/core/dod.py`：规则层（可观察性过滤、澄清缺口、DoD 渲染/解析、证据核验、结论渲染）。
 - `tests/test_dod_rules.py`：25 项规则单测（可观察性正反例、过滤、缺口、回读、核验、模型候选过滤、prompt 卫生、真值表复用）。
 - `tests/test_dod_worker.py`：10 项端到端（验收标准 1/2/3/4/6 + 幂等 + 开关对照）。
-- `L2-DOD-VERIFY.md`：设计说明（44 行，≤80 行）。
+- `L2-DOD-VERIFY.md`：设计说明（78 行，≤80 行）。
 - `L2-DOD-REPORT.md`：本报告。
 
 **修改（均为必要挂接点，未改既有断言）**
