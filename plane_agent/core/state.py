@@ -82,6 +82,24 @@ CREATE TABLE IF NOT EXISTS meta (
     value       TEXT NOT NULL,
     updated_at  TEXT NOT NULL
 );
+-- L2 DoD：DoD 的唯一可编辑事实源是工单评论；本表只存快照 + 幂等水位，
+-- 进程重启后仍能从评论恢复，不依赖内存缓存。items/gaps/missing 存 JSON。
+CREATE TABLE IF NOT EXISTS dod (
+    issue_id          TEXT PRIMARY KEY,
+    comment_id        TEXT NOT NULL DEFAULT '',
+    items             TEXT NOT NULL DEFAULT '[]',
+    gaps              TEXT NOT NULL DEFAULT '[]',
+    status            TEXT NOT NULL DEFAULT '',
+    source            TEXT NOT NULL DEFAULT '',
+    source_updated_at TEXT,
+    verify_sig        TEXT,
+    last_result       TEXT,
+    last_missing      TEXT NOT NULL DEFAULT '[]',
+    clarify_count     INTEGER NOT NULL DEFAULT 0,
+    reject_count      INTEGER NOT NULL DEFAULT 0,
+    created_at        TEXT,
+    updated_at        TEXT
+);
 """
 
 
@@ -549,6 +567,97 @@ class StateStore:
                 "ON CONFLICT(issue_id) DO UPDATE SET source_urls=excluded.source_urls",
                 (issue_id, json.dumps(urls or [], ensure_ascii=False)),
             )
+
+    # ---- dod（L2：DoD 快照 + 核验幂等水位）----
+
+    @staticmethod
+    def _decode_json_list(raw: str | None) -> list:
+        try:
+            value = json.loads(raw or "[]")
+            return value if isinstance(value, list) else []
+        except (TypeError, ValueError):
+            return []
+
+    def get_dod(self, issue_id: str) -> dict | None:
+        row = self._conn.execute(
+            "SELECT issue_id, comment_id, items, gaps, status, source, "
+            "source_updated_at, verify_sig, last_result, last_missing, "
+            "clarify_count, reject_count, created_at, updated_at "
+            "FROM dod WHERE issue_id = ?",
+            (issue_id,),
+        ).fetchone()
+        if not row:
+            return None
+        return {
+            "issue_id": row[0],
+            "comment_id": row[1],
+            "items": self._decode_json_list(row[2]),
+            "gaps": self._decode_json_list(row[3]),
+            "status": row[4],
+            "source": row[5],
+            "source_updated_at": row[6],
+            "verify_sig": row[7],
+            "last_result": row[8],
+            "last_missing": self._decode_json_list(row[9]),
+            "clarify_count": row[10] or 0,
+            "reject_count": row[11] or 0,
+            "created_at": row[12],
+            "updated_at": row[13],
+        }
+
+    def save_dod(
+        self,
+        issue_id: str,
+        *,
+        comment_id: str = "",
+        items: list[dict] | None = None,
+        gaps: list[str] | None = None,
+        status: str = "",
+        source: str = "",
+        source_updated_at: str = "",
+    ) -> None:
+        """写入/更新 DoD 快照；不清空既有核验水位（核验由 set_dod_verify 单独写）。"""
+        now = self._utc_now()
+        with self._write_tx():
+            self._conn.execute(
+                "INSERT INTO dod (issue_id, comment_id, items, gaps, status, source, "
+                "source_updated_at, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) "
+                "ON CONFLICT(issue_id) DO UPDATE SET "
+                "comment_id=excluded.comment_id, items=excluded.items, gaps=excluded.gaps, "
+                "status=excluded.status, source=excluded.source, "
+                "source_updated_at=excluded.source_updated_at, updated_at=excluded.updated_at",
+                (
+                    issue_id, comment_id,
+                    json.dumps(items or [], ensure_ascii=False),
+                    json.dumps(gaps or [], ensure_ascii=False),
+                    status, source, source_updated_at, now, now,
+                ),
+            )
+
+    def set_dod_verify(
+        self, issue_id: str, *, sig: str, result: str, missing: list[int] | None = None
+    ) -> None:
+        with self._write_tx():
+            self._conn.execute(
+                "UPDATE dod SET verify_sig=?, last_result=?, last_missing=?, updated_at=? "
+                "WHERE issue_id=?",
+                (sig, result, json.dumps(missing or [], ensure_ascii=False),
+                 self._utc_now(), issue_id),
+            )
+
+    def bump_dod_counter(self, issue_id: str, field: str) -> int:
+        """原子递增 clarify_count / reject_count，返回新值（供状态写入幂等键去重）。"""
+        if field not in {"clarify_count", "reject_count"}:
+            raise ValueError(f"未知 dod 计数: {field}")
+        with self._write_tx():
+            self._conn.execute(
+                f"UPDATE dod SET {field}={field}+1, updated_at=? WHERE issue_id=?",
+                (self._utc_now(), issue_id),
+            )
+            row = self._conn.execute(
+                f"SELECT {field} FROM dod WHERE issue_id=?", (issue_id,)
+            ).fetchone()
+            return int((row or [0])[0] or 0)
 
     def close(self) -> None:
         self._conn.close()

@@ -36,6 +36,15 @@ agent:
   triage_min_confidence: 0.6        # 低于此置信度不写字段
   triage_duplicate_mode: "fuzzy"    # fuzzy=difflib 查重；embedding 暂未实现，填其它值则用模型的 duplicate_of
 
+  # ---- L2 DoD 生成器 + 证据核验器（默认关闭，实验特性）----
+  # 开启后：Ready for AI 只定义承诺（写 DoD 评论，不执行正文）；Human Review
+  # 按 DoD 逐条核验证据，缺哪条退哪条。关闭时行为与旧版完全一致。
+  dod_enabled: false
+  dod_model: ""                     # 留空用 llm.default_model；建议配小模型
+  dod_use_model: true               # true=模型出候选再由规则过滤；false=纯规则候选
+  dod_min_items: 3                  # 至少几条可观察 DoD（PRD 验收门槛）
+  dod_max_items: 8                  # 上限，超出截断（边界条目优先保留）
+
   # ---- 状态回查：写入后回读 Plane 确认状态真的变了，不采信 API 200 ----
   # true  = 回读比对目标 state id，不符则下轮重试（推荐）
   # false = 退回旧行为：只信 API 返回码，供对照

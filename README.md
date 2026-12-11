@@ -79,6 +79,37 @@ AI Developing  (执行中；进度评论原地刷新)
 
 ---
 
+## 实验特性：DoD 生成器 + 证据核验器（L2，默认关闭）
+
+这是 plane-agent 从「执行者」走向「承诺管理者」的第一块拼图：**只定义承诺、核验承诺，不写正文制品**。默认关闭，开关是 `agent.dod_enabled`。
+
+**打开后它在一张工单上做两件事：**
+
+1. **定义承诺**：工单被拖进 `Ready for AI` 时，先产出一份可勾选的 DoD（验收标准），写成一条**可直接编辑的评论**。每条都带「证据：…」，并写明什么材料能证明通过；至少 3 条，且至少 1 条是「边界/非目标（这次不做什么）」。信息不足（比如只有一句话）时不硬编 DoD，而是转到 `Clarifying` 并逐条列出**具体缺什么**（"缺少目标用户"而不是"信息不足"）。
+2. **核验承诺**：工单在 `Human Review` 时，按 DoD 逐条核对评论区里执行方提交的证据。缺哪条就退回哪条，退回理由精确到「第 N 条」和缺的材料；全部找到也只说「通过（待人工签字）」，**agent 永远不会自己标 Done**。
+
+**规则优先**：模型只负责生成候选文本，条目是否可观察、证据是否齐全全部由确定性代码判定。找不到链接/文件/命令输出/日志/截图等可检查材料的条目会被直接丢弃，不会写进评论。核验默认 fail-closed：找不到材料就算缺证据。
+
+**执行方怎么交证据**：在工单评论里按条目编号写，例如 `DoD 3：<PR 链接 / 文件 / 命令输出>`。没有编号时，会退化为「材料 + 关键词重合」匹配；建议按编号写，结果最稳定。
+
+**人改优先**：DoD 就是那条评论，直接在 Plane 里改字、加条、删条都算数。下一轮核验会重新读取解析，按人的版本执行，**不需要重启进程**。
+
+**开关关闭时**：这段能力完全不生效——不生成 DoD、不写核验结论、不改任何状态，行为和改动前逐字一致；现有测试仍全部通过。打开后，`Ready for AI` 只定义承诺、**不执行正文**，执行由外部执行 agent 或人完成（这正是 L2 的流水线接口：DoD / 证据 / 核验结论）。
+
+```yaml
+agent:
+  dod_enabled: true       # 总开关，默认 false
+  dod_model: ""           # 留空用 llm.default_model；建议配小模型
+  dod_use_model: true     # false = 只用规则候选（离线/测试）
+  dod_min_items: 3
+  dod_max_items: 8
+```
+
+设计说明见 `L2-DOD-VERIFY.md`；测试见 `tests/test_dod_rules.py` 与 `tests/test_dod_worker.py`。
+
+---
+
+
 ## 3 分钟跑起来
 
 ```bash
@@ -196,6 +227,10 @@ plane_agent/
 | `agent.research_fallback_patterns` | 无标签工单的时效信号词表（默认含"今天/最新/股价"等），命中即自动开联网 + research 模板。设为空列表 `[]` 可关闭兜底 |
 | `agent.research_fallback_model` | 兜底命中时切入的模型，默认 `qwen3.5-4b-uncensored-hauhaucs-aggressive`（本地复测 6/6 稳定触发 `web_search`；旧默认 `qwen/qwen3-8b` 仅 2/6）。空串 / 不设则维持默认模型，可一键回退 |
 | `agent.repeat_comment_window` | 跨 run 重复结论评论抑制窗口，默认 3；设 0 关闭抑制 |
+| `agent.dod_enabled` | L2 DoD 生成器 + 证据核验器总开关，默认 `false`。打开后 `Ready for AI` 只写 DoD 评论、不执行正文；`Human Review` 按 DoD 逐条核验证据 |
+| `agent.dod_model` | DoD 生成用的模型，留空用 `llm.default_model`；只生成候选文本，是否保留由规则决定 |
+| `agent.dod_use_model` | `true`（默认）= 模型出候选再由规则过滤；`false` = 纯规则候选，离线/测试用 |
+| `agent.dod_min_items` / `dod_max_items` | DoD 最少/最多条数，默认 3 / 8；边界条目优先保留 |
 | `agent.resource_gate.enabled` | 资源闸门总开关。内存/显存不足时整轮延后，不领工单、不加载模型 |
 | `local_model.idle_unload` | 空闲主动卸载：agent 模型闲置超过 `idle_seconds` 且无活跃工单时自动卸载，不碰你手动加载的模型 |
 | `routes[].enable_tools` | 该路由是否允许 agentic 工具调用（联网搜索）。只给调研类路由开 |

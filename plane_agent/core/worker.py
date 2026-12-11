@@ -27,6 +27,7 @@ from ..models import gateway
 from ..models.gateway import get_gateway
 from ..models.gateway_common import local_provider
 from . import notify, resources, router
+from . import dod as dod_engine
 from .conclusion import (
     DEFAULT_SHORT_NEXT as _DEFAULT_SHORT_NEXT,
     DEFAULT_VERIFY_NEXT as _DEFAULT_VERIFY_NEXT,
@@ -245,6 +246,11 @@ class Worker:
         from .config import get_resource_gate
 
         self.resource_gate_cfg = get_resource_gate(self.cfg)
+        # L2 DoD 生成器 + 证据核验器（实验特性，默认关闭）。关闭时 run_once 完全
+        # 走旧路径；开启后 Ready for AI 只写 DoD 评论、不执行正文，Human Review
+        # 按 DoD 逐条核验证据。开关只影响这两条新增分支，不改既有状态语义。
+        self.dod_enabled = bool(self.agent_cfg.get("dod_enabled", False))
+        self.dod_min_items = max(1, int(self.agent_cfg.get("dod_min_items", 3)))
 
     def _backoff_target(self, states: list[dict], backlog: dict | None) -> dict | None:
         """SM-1：5 条失败回退分支的唯一目标解析入口——从真值表派生。
@@ -273,17 +279,23 @@ class Worker:
         return target
 
     @staticmethod
-    def _patch_key(issue_id: str, state_name: str, run_id: int | None) -> str:
+    def _patch_key(issue_id: str, state_name: str, run_id: int | None, key_suffix: str | None = None) -> str:
         """状态 patch 幂等键单一来源；无 run 的事件型写入带 UTC 微秒戳避免键固定。
 
         B2：recover_lease 等无 run 路径原先用 run:None 固定键，outbox 行 sent 后
         永久占位，同一工单第二次崩溃时 INSERT OR IGNORE 吞掉 patch——卡死。
         事件型写入用时间戳使每次成为独立事件；run 粒度写入键不变，幂等语义保留。
+
+        `key_suffix` 供无 run 上下文的新路径（DoD 澄清/退回）进一步区分轮次。
         """
         base = f"{issue_id}:patch_issue:{state_name.casefold()}"
         if run_id is not None:
-            return f"{base}:run:{run_id}"
-        return f"{base}:event:{datetime.now(timezone.utc).isoformat(timespec='microseconds')}"
+            key = f"{base}:run:{run_id}"
+        else:
+            key = f"{base}:event:{datetime.now(timezone.utc).isoformat(timespec='microseconds')}"
+        if key_suffix:
+            key = f"{key}:{key_suffix}"
+        return key
 
     def _write_state(
         self,
@@ -293,6 +305,7 @@ class Worker:
         *,
         event: str,
         run_id: int | None = None,
+        key_suffix: str | None = None,
     ) -> bool:
         """SM-3：状态写入的唯一收口——入 outbox（run 粒度键）+ 同步 flush + 回读校验。
 
@@ -300,13 +313,16 @@ class Worker:
         （执行前必须先看到 developing，异步/延迟发出会导致重复领取）。
         返回 outbox 里该 op 是否真的 sent（B3）：入队成功但 flush 失败一律 False，
         调用方据此拒绝标 done，不再把「入队」当「发出」。
+
+        `key_suffix` 供无 run 上下文的新路径（DoD 澄清/退回）区分轮次：同一工单可
+        反复澄清/退回，若都落到 `run:None` 会撞同一幂等键，第二次 patch 被吞。
         """
         if not target:
             return False
         from .state_machine import lookup
 
         lookup(self.require_ready_gate, event)  # 未知 event 在此即抛，保持原语义
-        key = self._patch_key(issue_id, target["name"], run_id)
+        key = self._patch_key(issue_id, target["name"], run_id, key_suffix=key_suffix)
         _, enqueued = self.store.enqueue_many_keys([(
             issue_id, "patch_issue",
             {"project_id": project_id, "issue_id": issue_id, "body": {"state": target["id"]}},
@@ -1467,6 +1483,238 @@ class Worker:
             seen_updated_at=issue.get("updated_at") or "",
         )
 
+    # ---- L2 DoD 生成器 + 证据核验器（实验特性，默认关闭）----
+    #
+    # 挂接点只有两个，均按「状态名」判定，不改既有状态语义：
+    #   Ready for AI  → 定义承诺：写 DoD 评论，不执行正文（PM 不越位当执行者）；
+    #   Human Review  → 核验承诺：按 DoD 逐条对证据，缺哪条退哪条。
+    # DoD 评论是唯一可编辑事实源：每轮都从 Plane 重新读取解析，人工改完立即生效，
+    # 不需要重启进程；本地 dod 表只存快照与核验幂等水位。
+
+    def run_dod_define(self, project: dict, issue: dict, states: list[dict]) -> str:
+        """Ready for AI：产出/复用 DoD；信息不足则转 Clarifying 并列具体缺口。"""
+        pid, iid = project["id"], issue["id"]
+        seq = f"{project.get('identifier', '?')}-{issue.get('sequence_id', '?')}"
+        comments = self.plane.comments(pid, iid)
+        existing = dod_engine.find_dod_comment(comments)
+        stored = self.store.get_dod(iid) or {}
+
+        if existing:
+            items = dod_engine.parse_dod_html(existing.get("comment_html") or "")
+            if items:
+                prev = [dod_engine.DodItem.from_dict(x) for x in stored.get("items") or []]
+                changed = bool(prev) and prev != items
+                source = "human" if changed else (stored.get("source") or "generated")
+                self.store.save_dod(
+                    iid, comment_id=existing.get("id") or "",
+                    items=[it.to_dict() for it in items], gaps=[],
+                    status="generated", source=source,
+                    source_updated_at=issue.get("updated_at") or "",
+                )
+                if changed:
+                    self.store.log_event(
+                        "dod_human_edited", issue_id=iid,
+                        payload={"items": len(items), "seq": seq},
+                    )
+                    log.info("DoD 已被人工修改，按新版本执行 %s（%d 条）", seq, len(items))
+                return "exists"
+            log.info("已有 DoD 评论但解析不出条目，重新生成 %s", seq)
+
+        gaps = dod_engine.assess_gaps(issue)
+        if len(gaps) >= 2:
+            self._dod_clarify(pid, iid, states, issue, gaps, seq)
+            return "clarify"
+
+        # 只有 llm 执行器才允许模型出候选；command/demo 执行器走纯规则，避免
+        # 开启 DoD 后意外触发一次未预期的模型加载。
+        use_model = bool(self.agent_cfg.get("dod_use_model", True)) and (
+            self.cfg.get("executor") == "llm"
+        )
+        model = str(self.agent_cfg.get("dod_model")
+                    or self.cfg.get("llm", {}).get("default_model") or "")
+        if use_model and model:
+            if not self._ensure_model("dod", model, iid):
+                log.warning("DoD 模型 %s 加载失败，本轮改用规则候选", model)
+                use_model = False
+            else:
+                self.store.mark_llm_activity()
+
+        items, dropped, model_used = dod_engine.generate(
+            issue, self.cfg, use_model=use_model, model=model
+        )
+        if len(items) < self.dod_min_items:
+            self._dod_clarify(
+                pid, iid, states, issue,
+                [
+                    "缺少可核对的交付物与材料（链接、文件、命令输出至少一种）",
+                    "缺少可执行的验收口径（数量、字段、阈值或格式）",
+                ],
+                seq,
+            )
+            return "clarify"
+
+        html = dod_engine.render_dod(items)
+        comment_id = self.plane.add_comment(pid, iid, html)
+        self.store.save_dod(
+            iid, comment_id=comment_id, items=[it.to_dict() for it in items],
+            gaps=[], status="generated", source="model" if model_used else "rules",
+            source_updated_at=issue.get("updated_at") or "",
+        )
+        self.store.log_event(
+            "dod_generated", issue_id=iid,
+            payload={
+                "seq": seq, "items": len(items), "dropped": len(dropped),
+                "model": model_used, "boundary": sum(1 for it in items if it.kind == "boundary"),
+            },
+        )
+        log.info("已为 %s 生成 %d 条 DoD（模型候选=%s，过滤 %d 条）",
+                 seq, len(items), model_used, len(dropped))
+        return "generated"
+
+    def _dod_clarify(
+        self,
+        project_id: str,
+        issue_id: str,
+        states: list[dict],
+        issue: dict,
+        gaps: list[str],
+        seq: str,
+    ) -> None:
+        """信息不足：列具体缺口 → 转 Clarifying → 本地记录幂等水位。"""
+        from .state_machine import (
+            EVENT_TRIAGE_CLARIFY, TARGET_CLARIFY, resolve_target,
+        )
+
+        body = "\n".join(f"- {gap}" for gap in gaps)
+        self.store.save_dod(
+            issue_id, items=[], gaps=gaps, status="clarifying", source="rules",
+            source_updated_at=issue.get("updated_at") or "",
+        )
+        round_no = self.store.bump_dod_counter(issue_id, "clarify_count")
+        self.plane.add_comment(
+            project_id, issue_id,
+            conclusion_html(
+                "先补点信息再定验收标准",
+                f"这单还缺这些具体信息：\n{body}",
+                f"补齐后拖回 {self.ready_state}，我会重新生成可勾选的 DoD。",
+            ),
+        )
+        clarifying = resolve_target(
+            TARGET_CLARIFY, gate=self.require_ready_gate,
+            ready_state=self.ready_state, review_state=self.review_state,
+            clarifying_state=self.clarifying_state, states=states,
+            backlog=_pick_state(states, "backlog") or _pick_state(states, "unstarted"),
+        )
+        if clarifying:
+            self._write_state(
+                project_id, issue_id, clarifying,
+                event=EVENT_TRIAGE_CLARIFY, key_suffix=f"dod_clarify:{round_no}",
+            )
+        self.store.log_event(
+            "dod_clarify", issue_id=issue_id,
+            payload={"seq": seq, "gaps": len(gaps)},
+        )
+        log.info("DoD 信息不足 %s，列 %d 项缺口并转 Clarifying", seq, len(gaps))
+
+    def run_dod_verify(self, project: dict, issue: dict, states: list[dict]) -> str:
+        """Human Review：按 DoD 逐条核验证据；缺哪条退哪条，永不自行标 Done。"""
+        pid, iid = project["id"], issue["id"]
+        seq = f"{project.get('identifier', '?')}-{issue.get('sequence_id', '?')}"
+        comments = self.plane.comments(pid, iid)
+        dod_comment = dod_engine.find_dod_comment(comments)
+        stored = self.store.get_dod(iid) or {}
+
+        if not dod_comment:
+            self._dod_verdict_no_dod(pid, iid, issue, stored)
+            return "no_dod"
+        items = dod_engine.parse_dod_html(dod_comment.get("comment_html") or "")
+        if not items:
+            self._dod_verdict_no_dod(pid, iid, issue, stored)
+            return "no_dod"
+
+        prev = [dod_engine.DodItem.from_dict(x) for x in stored.get("items") or []]
+        human_edited = bool(prev) and prev != items
+        self.store.save_dod(
+            iid, comment_id=dod_comment.get("id") or "",
+            items=[it.to_dict() for it in items], gaps=[], status="reviewed",
+            source="human" if human_edited else (stored.get("source") or "generated"),
+            source_updated_at=issue.get("updated_at") or "",
+        )
+        if human_edited:
+            self.store.log_event(
+                "dod_human_edited", issue_id=iid,
+                payload={"items": len(items), "seq": seq, "phase": "verify"},
+            )
+            log.info("核验按人工修改后的 DoD 执行 %s（%d 条）", seq, len(items))
+
+        evidence = dod_engine.evidence_pool(issue, comments)
+        missing = dod_engine.verify_items(items, evidence)
+        sig = dod_engine.signature(items, evidence)
+        # 只在「上一轮已通过且 DoD/证据都没变」时跳过；上一轮是退回时，工单被
+        # 执行方拖回 Human Review 必须重新核验（否则退回结论会被旧指纹吞掉）。
+        if (stored.get("verify_sig") == sig
+                and stored.get("last_result") == "pass"):
+            log.info("DoD 核验状态未变，跳过重复结论 %s", seq)
+            return "unchanged"
+
+        if not missing:
+            self.plane.add_comment(pid, iid, dod_engine.render_verdict(items, []))
+            self.store.set_dod_verify(iid, sig=sig, result="pass", missing=[])
+            self.store.log_event(
+                "dod_verify", issue_id=iid,
+                payload={"seq": seq, "result": "pass", "items": len(items)},
+            )
+            log.info("DoD 核验通过（待人工签字）%s", seq)
+            return "pass"
+
+        self.plane.add_comment(pid, iid, dod_engine.render_verdict(items, missing))
+        self.store.set_dod_verify(
+            iid, sig=sig, result="reject", missing=[idx for idx, _ in missing]
+        )
+        round_no = self.store.bump_dod_counter(iid, "reject_count")
+        # 退回复用既有 retry 目标（gate=True → Ready for AI）：不新增状态语义，
+        # R2 的单一真值表仍是唯一决策点；event 用既有 verification_failed 行。
+        from .state_machine import EVENT_VERIFY_FAILED
+
+        target = self._backoff_target(
+            states, _pick_state(states, "backlog") or _pick_state(states, "unstarted")
+        )
+        self._write_state(
+            pid, iid, target, event=EVENT_VERIFY_FAILED,
+            key_suffix=f"dod_reject:{round_no}",
+        )
+        self.store.log_event(
+            "dod_verify", issue_id=iid,
+            payload={
+                "seq": seq, "result": "reject",
+                "missing": [idx for idx, _ in missing], "items": len(items),
+            },
+        )
+        log.info("DoD 核验退回 %s：缺 %d 条（%s）", seq, len(missing),
+                 ",".join(str(idx) for idx, _ in missing))
+        return "reject"
+
+    def _dod_verdict_no_dod(self, project_id: str, issue_id: str, issue: dict, stored: dict) -> None:
+        """Human Review 但没有可解析的 DoD：只留一条说明，不猜、不自造验收标准。"""
+        sig = "no-dod:" + (issue.get("updated_at") or "")
+        if stored.get("verify_sig") == sig:
+            return
+        self.plane.add_comment(
+            project_id, issue_id,
+            conclusion_html(
+                "还没有验收标准，无法核验",
+                "这张工单在 Human Review，但评论区找不到可解析的 DoD（编号 + 证据）。"
+                "没有可对照的验收标准时，我不会凭感觉判通过。",
+                f"请拖回 {self.ready_state} 让 agent 生成 DoD，或直接在评论里补一份带编号的 DoD。",
+            ),
+        )
+        self.store.save_dod(
+            issue_id, comment_id="", items=[], gaps=[], status="missing",
+            source="", source_updated_at=issue.get("updated_at") or "",
+        )
+        self.store.set_dod_verify(issue_id, sig=sig, result="no_dod", missing=[])
+        self.store.log_event("dod_verify", issue_id=issue_id, payload={"result": "no_dod"})
+
     # ---- 评论回复 ----
 
     def _mark_reply_seen(self, project_id: str, issue_id: str) -> None:
@@ -1916,6 +2164,40 @@ class Worker:
                         )
                         self._emit_notice("needs_human", n.level, n.title, n.detail, issue["id"])
                         continue
+
+                # L2 DoD：按状态名挂接，先于终态/租约/闸门判定。Ready for AI 只定义
+                # 承诺（写 DoD，不执行正文）；Human Review 按 DoD 核验证据。关闭开关
+                # 时整块跳过，后续路径与改动前逐字一致（验收标准 6）。
+                if self.dod_enabled and state_name_cf == self.review_state.casefold():
+                    has_work = True
+                    try:
+                        self.run_dod_verify(project, issue, states)
+                        handled += 1
+                    except ModelDeferred as exc:
+                        self._on_model_deferred(exc, issue["id"])
+                    except Exception:  # noqa: BLE001
+                        log.warning(
+                            "DoD 核验失败 %s: %s",
+                            issue.get("sequence_id"), traceback.format_exc(limit=2),
+                        )
+                    finally:
+                        self._mark_reply_seen(project["id"], issue["id"])
+                    continue
+                if self.dod_enabled and state_name_cf == ready_cf:
+                    has_work = True
+                    try:
+                        self.run_dod_define(project, issue, states)
+                        handled += 1
+                    except ModelDeferred as exc:
+                        self._on_model_deferred(exc, issue["id"])
+                    except Exception:  # noqa: BLE001
+                        log.warning(
+                            "DoD 生成失败 %s: %s",
+                            issue.get("sequence_id"), traceback.format_exc(limit=2),
+                        )
+                    finally:
+                        self._mark_reply_seen(project["id"], issue["id"])
+                    continue
 
                 # 终态：不再处理
                 if state_group in {"completed", "cancelled"}:

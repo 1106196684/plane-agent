@@ -73,6 +73,16 @@ def _default_cfg() -> dict:
             "triage_model": "",
             "triage_min_confidence": 0.6,
             "triage_duplicate_mode": "fuzzy",
+            # ---- L2 DoD 生成器 + 证据核验器（默认关闭，实验特性）----
+            # 关闭时行为与改动前完全一致；开启后 worker 在 Ready for AI 只定义承诺
+            # （写 DoD 评论，不执行正文），在 Human Review 按 DoD 逐条核验证据。
+            "dod_enabled": False,
+            # 空 = 用 llm.default_model；建议配小模型，DoD 只是候选文本。
+            "dod_model": "",
+            # True = 先让模型出候选，再由规则过滤；False = 纯规则候选（离线/测试用）。
+            "dod_use_model": True,
+            "dod_min_items": 3,
+            "dod_max_items": 8,
             # ---- 心跳（REQ-4）----
             "heartbeat_seconds": 60,
             # ---- 第三轮 OPT-2/3/5/6（与 config.example.yaml 逐项一致）----

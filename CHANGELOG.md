@@ -1,5 +1,17 @@
 # 变更说明
 
+## 未发布 · L2-DOD 批：DoD 生成器 + 证据核验器（实验特性，默认关闭）
+
+按 PRD v0.1 §2/§3/§4/§6 的 L2 首发切片实现：让 worker 能在一张工单上定义承诺（DoD）并核验承诺（证据 → 结论），不写正文制品。默认关闭，`agent.dod_enabled: false`；关闭时行为与改动前逐字一致，全部既有测试通过。
+
+- **定义承诺**：工单进 `Ready for AI` 时生成 ≥3 条可观察 DoD，写成一条可直接编辑的评论；每条带「证据：…」，至少 1 条边界/非目标。信息不足（如一句话工单）不硬编 DoD，转 `Clarifying` 并列出 ≥2 项**具体**缺口。
+- **核验承诺**：工单在 `Human Review` 时按 DoD 逐条对证据，缺哪条退哪条，理由精确到「第 N 条」；全通过也只说「通过（待人工签字）」，**永不自行标 Done**。退回/澄清复用既有真值表行（`verification_failed` / `triage_clarifying`），不新增状态语义。
+- **规则优先**：新增 `plane_agent/core/dod.py` 纯函数层。`is_observable` 用可观察材料白名单 + 空洞词黑名单做代码级过滤，模型只出候选 JSON；`assess_gaps` 按五个槽位判定信息充分性；`verify_items` fail-closed 匹配证据，DoD/结论评论排除出证据池防自证。
+- **数据落点**：DoD/结论存 Plane 评论（人工可编辑、每轮重读，人改立即生效且无需重启）；本地 sqlite 新增 `dod` 表只存快照与核验幂等水位。`_write_state` 新增可选 `key_suffix`，让同一工单可反复澄清/退回而不撞幂等键。
+- **配置**：`config.py` 与 `config.example.yaml` 新增 `agent.dod_enabled` / `dod_model` / `dod_use_model` / `dod_min_items` / `dod_max_items`，默认关闭。
+- **测试**：新增 `tests/test_dod_rules.py`（25 项：可观察性正反例、过滤、缺口、解析回读、证据核验、模型候选过滤、真值表复用）与 `tests/test_dod_worker.py`（10 项：验收标准 1–4/6 端到端 + 幂等）；全量单测 530 项（原 495）全绿。
+- **文档**：README 增加「实验特性」一节；新增 `L2-DOD-VERIFY.md` 设计说明（挂接点/数据/规则/回滚）。
+
 ## v0.18.0 · 2026-12-11 · Orca 审计 B1-B4 修复批
 
 按 Orca 只读审计报告 `BUG-AUDIT.md`（基线 fbdf1f9）修复 1 阻断 + 3 高危，在 v0.17.0 上落地。中/低严重度 19 项本批不处理。
