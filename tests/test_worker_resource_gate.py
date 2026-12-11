@@ -196,6 +196,12 @@ class TestLLMPaths(unittest.TestCase):
         ctx = ExecutionContext(model="m", prompt_template="default")
         issue = {"id": "i1", "name": "x", "description_stripped": "这是一条足够长的工单描述，用于测试活动打点", "sequence_id": "1"}
         project = {"id": "p1", "identifier": "P"}
+        # B4：测试必须提供真实状态集合（含配置的 Human Review）。原先传 [] 靠
+        # "review 找不到回退 completed"才跑得到执行阶段——那条回退路径已禁止。
+        states = [
+            {"id": "s-start", "name": "AI Developing", "group": "started"},
+            {"id": "s-review", "name": "Human Review", "group": "completed"},
+        ]
         with _patch_vram_free(), \
              patch("plane_agent.core.worker.router.resolve_context", return_value=ctx), \
              patch("plane_agent.core.worker.get_executor") as get_exec, \
@@ -204,7 +210,7 @@ class TestLLMPaths(unittest.TestCase):
             # 只要确认 mark 在 executor 前被调用即可，执行细节用异常短路。
             get_exec.return_value.run.side_effect = RuntimeError("stop")
             try:
-                worker.handle_issue(project, issue, [])
+                worker.handle_issue(project, issue, states)
             except Exception:
                 pass
             mark.assert_called_once()

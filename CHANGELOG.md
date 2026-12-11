@@ -1,5 +1,16 @@
 # 变更说明
 
+## v0.18.0 · 2026-12-11 · Orca 审计 B1-B4 修复批
+
+按 Orca 只读审计报告 `BUG-AUDIT.md`（基线 fbdf1f9）修复 1 阻断 + 3 高危，在 v0.17.0 上落地。中/低严重度 19 项本批不处理。
+
+- **B1 f-string 语法错误（阻断）**：`verifier.py` 的 `too_short` evidence 把 `len(re.sub(...))` 放进 f-string 表达式且含反斜杠——Python 3.10/3.11 解析阶段即 `SyntaxError`（本机 3.13 才绿）。改为先算 `body_chars` 再格式化，同时把 `r'\\s'`（字面"反斜杠+s"，不匹配空白）修正为 `r'\s'`。全仓 AST 扫描确认仅此一处。
+- **B2 租约回退幂等键固定（高）**：`_patch_key()` 统一生成状态 patch 键——run 粒度键保持不变；无 run 的事件型写入（recover_lease 等）带 UTC 微秒戳，每次成为独立事件。原 `run:None` 固定键在 outbox 行 sent 后永久占位，同一工单第二次崩溃即被 `INSERT OR IGNORE` 吞掉 patch，工单卡死 + 评论每轮刷屏。
+- **B3 入队当发出（高）**：新增 `StateStore.op_status_by_key()` 权威查询；`_write_state`/`_deliver` 统一返回"该 op 是否真的 sent"，flush 失败（pending/dead）或键被吞一律 False；`handle_issue` 返回交付确认，`run_once` 仅在 True 时标 `done=1` 并清零失败计数，否则记失败留待下轮补发。原实现入队即报成功→本地标完成→Plane 仍在处理中的假成功链被切断。
+- **B4 review 状态回退 completed（高）**：新增 `_resolve_review_state()` 单一收口，三处（worker 两分支 + `state_machine.resolve_target`）全部改为按名字精确匹配，找不到返回 None + error 事件/日志，绝不回退 completed（Plane 默认 Done）。`handle_issue` 在 review 缺失时于写任何 Plane 字段前抛 `SkipIssue`，避免发"已完成"评论却停在 developing。
+- 验证：新增 `tests/test_audit_b1_b4.py` 14 项（含 AST 反斜杠扫描、三次租约回退全 patch、flush 失败不报成功、review 缺状态拒绝交付）；4 组变异体对照均有效——固定键 / 入队当发出 / completed 回退 / 错误正则，对应用例立即变红，代码已自动还原。过程中修正一处测试基线错误（缺 Done 候选导致 B4 变异体假绿）与一处既有测试前提（B4 后 `handle_issue([])` 不再能跑到执行阶段，改为传真实状态集合）。
+- 九步门禁全绿：550 单测（上批 536，+14）、20/20 评测、9 prompt、版本一致、凭据 0 命中。
+
 ## v0.17.0 · 2026-12-08 · verify 可观测字段 + 代码路由预算
 
 按产品会话《统一修改清单（B 批 + A 批）》执行。清单基线 `fbdf1f9`（v0.15.0）已过期：v0.16.0（`a19e11c`）在清单提交前落地，本批以 `a19e11c` 为基线。

@@ -151,7 +151,9 @@ def resolve_target(
         None,
     )
     if target_kind == TARGET_REVIEW:
-        return by_name(review_state) or next((s for s in states if s.get("group") == "completed"), None)
+        # B4：review 只按名字精确匹配。原先找不到就回退 completed 组（Plane 默认 Done），
+        # 静默违反「agent 绝不自己标 Done」。宁可不交付也不误标——返回 None。
+        return by_name(review_state)
     if target_kind == TARGET_CLARIFY:
         return by_name(clarifying_state) or backlog
     if target_kind == TARGET_RETRY:

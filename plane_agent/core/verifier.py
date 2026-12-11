@@ -219,10 +219,11 @@ def verify_output(
 
     # 1) 过短：去掉待确认行后不足 20 字
     body = "\n".join(ln for ln in text.splitlines() if "待确认" not in ln)
-    if len(re.sub(r"\s", "", body)) < 20:
+    body_chars = len(re.sub(r"\s", "", body))  # B1：先算再格式化——f-string 表达式内禁反斜杠（Python <3.12 解析失败）
+    if body_chars < 20:
         findings.append(Finding(
             "too_short", "产出内容过短，不足以作为交付物。",
-            f"实际正文 {len(re.sub(r'\\s', '', body))} 字，期望 ≥20 字",
+            f"实际正文 {body_chars} 字，期望 ≥20 字",
         ))
 
     # 2) 条数不足：描述要求 N 条，产出列表项 < N

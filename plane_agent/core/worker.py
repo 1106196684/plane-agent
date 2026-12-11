@@ -117,6 +117,16 @@ def _state_by_name(states: list[dict], name: str) -> dict | None:
     return None
 
 
+def _resolve_review_state(states: list[dict], review_name: str) -> dict | None:
+    """B4：review 状态只按名字精确匹配，绝不回退到 completed 组。
+
+    原实现找不到 Human Review 时回退任意 completed 状态（Plane 默认 Done），
+    静默违反「agent 绝不自己标 Done」。宁可不交付也不误标——返回 None 后
+    调用方拒绝 patch，工单停在 developing 由人工处理。
+    """
+    return _state_by_name(states, review_name)
+
+
 def _state_map(states: list[dict]) -> dict[str, str]:
     return {s["id"]: s.get("group") for s in states}
 
@@ -262,6 +272,19 @@ class Worker:
                 )
         return target
 
+    @staticmethod
+    def _patch_key(issue_id: str, state_name: str, run_id: int | None) -> str:
+        """状态 patch 幂等键单一来源；无 run 的事件型写入带 UTC 微秒戳避免键固定。
+
+        B2：recover_lease 等无 run 路径原先用 run:None 固定键，outbox 行 sent 后
+        永久占位，同一工单第二次崩溃时 INSERT OR IGNORE 吞掉 patch——卡死。
+        事件型写入用时间戳使每次成为独立事件；run 粒度写入键不变，幂等语义保留。
+        """
+        base = f"{issue_id}:patch_issue:{state_name.casefold()}"
+        if run_id is not None:
+            return f"{base}:run:{run_id}"
+        return f"{base}:event:{datetime.now(timezone.utc).isoformat(timespec='microseconds')}"
+
     def _write_state(
         self,
         project_id: str,
@@ -275,29 +298,35 @@ class Worker:
 
         成功→review 与 5 条失败回退都走这里；领取→developing 保持直写
         （执行前必须先看到 developing，异步/延迟发出会导致重复领取）。
-        返回是否真的入队并发出；被幂等吞掉时记 op_dropped 事件、不假报成功。
+        返回 outbox 里该 op 是否真的 sent（B3）：入队成功但 flush 失败一律 False，
+        调用方据此拒绝标 done，不再把「入队」当「发出」。
         """
         if not target:
             return False
         from .state_machine import lookup
 
-        row = lookup(self.require_ready_gate, event)
-        key = f"{issue_id}:patch_issue:{target['name'].casefold()}:run:{run_id}"
+        lookup(self.require_ready_gate, event)  # 未知 event 在此即抛，保持原语义
+        key = self._patch_key(issue_id, target["name"], run_id)
         _, enqueued = self.store.enqueue_many_keys([(
             issue_id, "patch_issue",
             {"project_id": project_id, "issue_id": issue_id, "body": {"state": target["id"]}},
             key,
         )])
         self.flush_outbox()
-        if key in enqueued:
-            log.info("状态 → %s（已入 outbox，event=%s）", target["name"], event)
-        else:
+        status = self.store.op_status_by_key(key)
+        if status == "sent":
+            log.info("状态 → %s（已发出，event=%s）", target["name"], event)
+            return True
+        # 入队被吞（键重复）或 flush 失败（pending/dead）都不算交付成功。
+        if key not in enqueued:
             log.warning("状态 → %s 入队被跳过（幂等键重复，event=%s）", target["name"], event)
             self.store.log_event(
                 "outbox", issue_id=issue_id, run_id=run_id,
                 payload={"stage": "op_dropped", "op": "patch_issue", "event": event, "result": "dropped"},
             )
-        return key in enqueued
+        else:
+            log.warning("状态 → %s 已入队但未发出（status=%s，event=%s）", target["name"], status, event)
+        return False
 
     def _settle(
         self,
@@ -719,8 +748,10 @@ class Worker:
 
     # ---- 工单处理流水线（V2：由单个 400 行方法拆成 5 个阶段）----
 
-    def handle_issue(self, project: dict, issue: dict, states: list[dict]) -> None:
+    def handle_issue(self, project: dict, issue: dict, states: list[dict]) -> bool:
         """工单处理主流程：前置检查 → 准备 → 执行 → 评估 → 交付。
+
+        返回交付是否确认发出（B3）；run_once 只在 True 时标 done=1。
 
         原为一个约 400 行的方法，把五个阶段平铺在同一层，任何一处失败都要在
         当场重复「写摘要/发评论/改状态/抛出」。V2 按职责拆成阶段方法：
@@ -737,6 +768,10 @@ class Worker:
 
         backlog = self._preflight(project, issue, states, seq)
         developing, review = self._resolve_flow_states(states)
+        if review is None:
+            # B4：Human Review 状态缺失——在写任何 Plane 字段前拒绝交付，
+            # 避免发"已完成"评论却停在 developing 的假完成。工单留原地等人工修配置。
+            raise SkipIssue("review_state_missing", "待人工复核状态缺失，拒绝交付以免误标 Done")
         progress = self._open_progress(project, issue, seq, developing)
 
         ctx, executor, has_search, memory_window = self._prepare_execution(
@@ -749,7 +784,7 @@ class Worker:
             project, issue, states, backlog, ctx, output, run_id, prompt_ver,
             progress, seq, memory_window, has_search,
         )
-        self._deliver(project, issue, ctx, output, run_id, review, seq, link_next)
+        return self._deliver(project, issue, ctx, output, run_id, review, seq, link_next)
 
     def _preflight(self, project: dict, issue: dict, states: list[dict], seq: str) -> dict | None:
         """前置检查：描述是否够、是否超出能力边界。不过即移交并抛 SkipIssue。
@@ -806,13 +841,28 @@ class Worker:
         return _pick_state(states, "backlog") or _pick_state(states, "unstarted")
 
     def _resolve_flow_states(self, states: list[dict]) -> tuple[dict | None, dict | None]:
-        """解析本轮的「处理中」与「待人工复核」两个状态。"""
+        """解析本轮的「处理中」与「待人工复核」两个状态。
+
+        B4：review 只走 _resolve_review_state 精确匹配，两处分支都不再回退
+        completed。gate=False 分支原先无条件取 completed，等于每次交付都自标
+        Done——同样禁止，找不到 review_state 就返回 None 拒绝交付。
+        """
         if self.require_ready_gate:
             developing = _state_by_name(states, self.developing_state) or _pick_state(states, "started")
-            review = _state_by_name(states, self.review_state) or _pick_state(states, "completed")
         else:
             developing = _pick_state(states, "started") or _pick_state(states, "unstarted")
-            review = _pick_state(states, "completed")
+        review = _resolve_review_state(states, self.review_state)
+        if review is None:
+            log.error(
+                "配置的 review_state=%s 在项目中找不到，拒绝交付——禁止回退到 completed 自标 Done。"
+                "请检查项目状态名或 agent.review_state 配置", self.review_state,
+            )
+            self.store.log_event(
+                "state_error", payload={
+                    "stage": "review_state_missing", "review_state": self.review_state,
+                    "reason": "refuse_to_mark_done",
+                },
+            )
         return developing, review
 
     def _open_progress(
@@ -1172,8 +1222,12 @@ class Worker:
         review: dict | None,
         seq: str,
         link_next: str,
-    ) -> None:
-        """成功交付：结论评论 + 状态置 review 同事务入 outbox，再 flush。"""
+    ) -> bool:
+        """成功交付：结论评论 + 状态置 review 同事务入 outbox，再 flush。
+
+        B3：返回 review patch 是否真的发出；_write_state 同口径。run_once 据此
+        拒绝在"已入队但未发出"时标 done=1，避免本地假完成、Plane 仍在处理中。
+        """
         # REQ-3：完成停在 Human Review，不由 agent 直接标 Done。
         # REQ-5：产出 + 收尾合并成一条结论评论。
         # ADV-1：结论评论 + 状态置 review 这一对走 outbox——同一本地事务入队，
@@ -1203,8 +1257,9 @@ class Worker:
         # G21R-1：评论与状态 patch 在同一本地事务入队，保证崩溃补发的原子性。
         # 评论键仍是 issue+fingerprint（跨 run 同结论抑制）；patch 键带 run 粒度
         # （SM-3 的 _write_state 只负责独立状态写入，成功路径为保原子性保留此处合批）。
+        patch_key = ""
         if review:
-            patch_key = f"{issue['id']}:patch_issue:{review['name'].casefold()}:run:{run_id}"
+            patch_key = self._patch_key(issue["id"], review["name"], run_id)
             ops.append(
                 (
                     issue["id"],
@@ -1215,27 +1270,31 @@ class Worker:
             )
         _, enqueued_keys = self.store.enqueue_many_keys(ops)
         self.flush_outbox()
+        delivered = True
         if review:
-            patch_key = f"{issue['id']}:patch_issue:{review['name'].casefold()}:run:{run_id}"
-            if patch_key in enqueued_keys:
-                log.info("状态 → %s（已入 outbox）", review["name"])
+            status = self.store.op_status_by_key(patch_key)
+            delivered = status == "sent"
+            if delivered:
+                log.info("状态 → %s（已发出）", review["name"])
             else:
-                # 评论被 G21-4 抑制是预期的，不计入此处；只报 patch 被吞。
+                # 评论被 G21-4 抑制是预期的；只报 patch 未发出（键重复或 flush 失败）。
+                stage = "op_dropped" if patch_key not in enqueued_keys else "not_sent"
                 log.warning(
-                    "状态 → %s 入队被跳过（幂等键重复），本轮未发出 patch；"
-                    "检查 outbox 是否已有该 run 的 patch_issue", review["name"],
+                    "状态 → %s 未发出（status=%s），本轮不标完成；下一轮 outbox 补发",
+                    review["name"], status,
                 )
                 self.store.log_event(
                     "outbox",
                     issue_id=issue["id"],
                     run_id=run_id,
                     payload={
-                        "stage": "op_dropped",
+                        "stage": stage,
                         "op": "patch_issue",
-                        "result": "dropped",
+                        "result": "dropped" if stage == "op_dropped" else "pending",
                     },
                 )
         log.info("完成 %s", seq)
+        return delivered
 
     # ---- 租约自愈 ----
 
@@ -1915,17 +1974,24 @@ class Worker:
                     else:
                         continue
                 try:
-                    self.handle_issue(project, issue, states)
-                    self.store.set_issue(
-                        issue_id=issue["id"],
-                        project_id=project["id"],
-                        seq=f"{project.get('identifier')}-{issue.get('sequence_id')}",
-                        done=1,
-                        # RT-3：成功即清零失败计数与失败标记，下一轮同工单不再背历史失败。
-                        failed=0,
-                        fail_count=0,
-                        seen_updated_at=self.issue_updated_at(project, issue["id"]),
-                    )
+                    delivered = self.handle_issue(project, issue, states)
+                    # B3：状态 patch 未发出（入队成功但 flush 失败/键被吞）时不得标
+                    # done=1——否则本地认为完成、Plane 仍在处理中，下一轮靠租约超时
+                    # 才重来。未发出记为失败，让下一轮重新领取并让 outbox 补发。
+                    if delivered:
+                        self.store.set_issue(
+                            issue_id=issue["id"],
+                            project_id=project["id"],
+                            seq=f"{project.get('identifier')}-{issue.get('sequence_id')}",
+                            done=1,
+                            # RT-3：成功即清零失败计数与失败标记，下一轮同工单不再背历史失败。
+                            failed=0,
+                            fail_count=0,
+                            seen_updated_at=self.issue_updated_at(project, issue["id"]),
+                        )
+                    else:
+                        log.warning("工单 %s 状态未确认发出，不标完成，留待下轮补发", seq)
+                        self._record_failure(project, issue, entry, is_agent_failure=True)
                     handled += 1
                 except ModelDeferred as exc:
                     self._on_model_deferred(exc, issue["id"])

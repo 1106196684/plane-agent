@@ -223,6 +223,17 @@ class StateStore:
             for r in rows
         ]
 
+    def op_status_by_key(self, key: str) -> str | None:
+        """按幂等键查 outbox 真实状态；无该行返回 None。
+
+        B3：_write_state/_deliver 不得把「入队成功」当「已发出」——
+        flush 失败可能让 op 停在 pending 或变 dead。调用方据此判定交付是否落地。
+        """
+        row = self._conn.execute(
+            "SELECT status FROM outbox WHERE idempotency_key=?", (key,)
+        ).fetchone()
+        return row[0] if row else None
+
     def mark_sent(self, op_id: int) -> None:
         with self._write_tx():
             self._conn.execute(

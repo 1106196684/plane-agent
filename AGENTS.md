@@ -115,6 +115,10 @@
 | 元数据每轮全量拉取（API-2/3）           | `labels()`/`states()` 每轮 API；空闲期仍 15s 轮询 | v0.16.0 已修：labels 类级 300s TTL；连续 N 轮无活切 60s 间隔，webhook/有活立即恢复 | `states()` 禁止缓存——状态流转写完要回读权威值，缓存旧 ID 会让目标解析失效；Plane v1.5.1 对 `updated_at__gte` 静默忽略（实测），issues 增量不可接 |
 | verify 事件无判据现场（B-1）            | 15/15 条 `codes=[]`，无法判断判据是否部署、为何没命中 | v0.17.0 已修：`verify_observability()` 与 `verify_output` 共用判据量；事件带 6 个可观测字段，二次校验记 `revised` | 根因是判据未部署（事件最晚 12-07，v0.16.0 12-08 19:19 才提交），不是判据缺失；不得据错误诊断加强判据，避免误拦手写合格产出 |
 | 代码路由吃全局 1600 预算（B-3）         | 代码工单物理性写不完，`completion=353` vs `output_len=1037` | v0.17.0 已修：代码路由显式 `max_tokens=6000`，模板同步 | 全局 `llm.max_tokens` 不动，调研/云端路由不受影响；1600→3200 正文为 0（混合思考模型实测） |
+| f-string 内反斜杠（审计 B1）            | `too_short` evidence 把 re.sub 塞进 f-string 表达式且含 `\\s` | v0.18.0 已修：先算 `body_chars` 再格式化，正则回退 `r'\s'` | Python 3.10/3.11 禁止 f-string 表达式含反斜杠（3.13 才绿）；本机只有 3.13，靠 AST 走查兜住 |
+| 租约回退幂等键固定 run:None（审计 B2）  | outbox sent 行永久占位，第二次崩溃 patch 被 INSERT OR IGNORE 吞掉 | v0.18.0 已修：`_patch_key()` 对无 run 事件带 UTC 微秒戳，每次独立 | 事件型写入不该用永久幂等键；run 粒度键保持不变（幂等语义保留） |
+| 入队当发出 / 假完成链（审计 B3）        | `_write_state`/`_deliver` 返回 `key in enqueued`，run_once 无条件 done=1 | v0.18.0 已修：`op_status_by_key()` 权威判定 sent；未发出记失败、不标 done | flush 失败可能停 pending/dead；变异体"入队当发出"必须让测试变红 |
+| review 状态回退 completed（审计 B4）    | 找不到 Human Review 就回退第一个 completed（默认 Done），静默违反"绝不自己标 Done" | v0.18.0 已修：`_resolve_review_state()` 三处收口，精确匹配、找不到返回 None + 拒绝写入 | 三处散落（worker 两分支 + state_machine）必须同时改；测试须提供 Done 候选，否则"不回退"与"没得回退"无法区分（假绿） |
 
 ---
 
