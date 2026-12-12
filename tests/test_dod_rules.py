@@ -175,10 +175,21 @@ class TestRenderParse(unittest.TestCase):
         self.assertFalse(dod.is_observable(parsed[1]))
 
     def test_find_latest_dod_comment(self):
+        """Plane 评论接口返回新→旧，但 find_dod_comment 按 created_at 降序取最新。"""
         comments = [
-            {"id": "c1", "comment_html": dod.render_dod([dod.DodItem("旧", "链接")])},
-            {"id": "c2", "comment_html": "<p>普通评论</p>"},
-            {"id": "c3", "comment_html": dod.render_dod([dod.DodItem("新", "链接")])},
+            {"id": "c1", "comment_html": dod.render_dod([dod.DodItem("旧旧旧", "链接")]), "created_at": "2026-12-10T10:00:00Z"},
+            {"id": "c2", "comment_html": "<p>普通评论</p>", "created_at": "2026-12-10T11:00:00Z"},
+            {"id": "c3", "comment_html": dod.render_dod([dod.DodItem("新新新", "链接")]), "created_at": "2026-12-10T12:00:00Z"},
+        ]
+        found = dod.find_dod_comment(comments)
+        self.assertEqual(found["id"], "c3")
+
+    def test_find_dod_comment_reverse_order(self):
+        """即使 Plane 返回旧→新（升序），created_at 降序仍取最新。"""
+        comments = [
+            {"id": "c1", "comment_html": dod.render_dod([dod.DodItem("旧", "链接")]), "created_at": "2026-12-10T08:00:00Z"},
+            {"id": "c2", "comment_html": dod.render_dod([dod.DodItem("中", "链接")]), "created_at": "2026-12-10T10:00:00Z"},
+            {"id": "c3", "comment_html": dod.render_dod([dod.DodItem("新", "链接")]), "created_at": "2026-12-10T12:00:00Z"},
         ]
         found = dod.find_dod_comment(comments)
         self.assertEqual(found["id"], "c3")

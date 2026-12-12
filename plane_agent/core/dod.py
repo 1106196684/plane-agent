@@ -437,11 +437,12 @@ def parse_dod_html(comment_html: str) -> list[DodItem]:
 
 
 def find_dod_comment(comments: list[dict]) -> dict | None:
-    """取最近一条 DoD 评论（Plane 评论按时间正序返回，取最后一条）。"""
+    """取最新一条 DoD 评论（按 created_at 降序）。"""
     found = None
-    for comment in comments or []:
+    for comment in sorted(comments or [], key=lambda c: c.get("created_at", ""), reverse=True):
         if DOD_MARKER in (comment.get("comment_html") or ""):
             found = comment
+            break
     return found
 
 

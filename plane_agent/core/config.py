@@ -83,6 +83,8 @@ def _default_cfg() -> dict:
             "dod_use_model": True,
             "dod_min_items": 3,
             "dod_max_items": 8,
+            # 空 = 所有工单都触发 DoD；有值 = 只对挂了该标签的工单触发（区分存量单）。
+            "dod_trigger_label": "",
             # ---- 心跳（REQ-4）----
             "heartbeat_seconds": 60,
             # ---- 第三轮 OPT-2/3/5/6（与 config.example.yaml 逐项一致）----

@@ -251,6 +251,27 @@ class Worker:
         # 按 DoD 逐条核验证据。开关只影响这两条新增分支，不改既有状态语义。
         self.dod_enabled = bool(self.agent_cfg.get("dod_enabled", False))
         self.dod_min_items = max(1, int(self.agent_cfg.get("dod_min_items", 3)))
+        self.dod_trigger_label = (self.agent_cfg.get("dod_trigger_label") or "").strip()
+
+    def _issue_has_dod_label(self, project_id: str, issue: dict) -> bool:
+        """L2：只对挂了 dod_trigger_label 的工单执行 DoD 处理。
+
+        空 = 向后兼容：所有工单触发；有值 = 只对该标签名的工单触发，
+        无标签的存量 Human Review / Ready for AI 工单跳过 DoD 核验/生成。
+        """
+        trigger = self.dod_trigger_label
+        if not trigger:
+            return True
+        labels = self.plane.labels(project_id)
+        label_by_id = {lb["id"]: lb.get("name", "") for lb in labels}
+        for lb_id in issue.get("labels") or []:
+            if isinstance(lb_id, str):
+                if label_by_id.get(lb_id, "").strip().casefold() == trigger.casefold():
+                    return True
+            elif isinstance(lb_id, dict):
+                if (lb_id.get("name") or "").strip().casefold() == trigger.casefold():
+                    return True
+        return False
 
     def _backoff_target(self, states: list[dict], backlog: dict | None) -> dict | None:
         """SM-1：5 条失败回退分支的唯一目标解析入口——从真值表派生。
@@ -2165,10 +2186,11 @@ class Worker:
                         self._emit_notice("needs_human", n.level, n.title, n.detail, issue["id"])
                         continue
 
-                # L2 DoD：按状态名挂接，先于终态/租约/闸门判定。Ready for AI 只定义
-                # 承诺（写 DoD，不执行正文）；Human Review 按 DoD 核验证据。关闭开关
-                # 时整块跳过，后续路径与改动前逐字一致（验收标准 6）。
-                if self.dod_enabled and state_name_cf == self.review_state.casefold():
+                # L2 DoD：按状态名挂接，只对挂了 dod_trigger_label 的工单生效（防扫存量单）。
+                # 先于终态/租约/闸门判定。Ready for AI 只定义承诺（写 DoD，不执行正文）；
+                # Human Review 按 DoD 核验证据。关闭开关时整块跳过。
+                if (self.dod_enabled and state_name_cf == self.review_state.casefold()
+                        and self._issue_has_dod_label(project["id"], issue)):
                     has_work = True
                     try:
                         self.run_dod_verify(project, issue, states)
@@ -2183,7 +2205,8 @@ class Worker:
                     finally:
                         self._mark_reply_seen(project["id"], issue["id"])
                     continue
-                if self.dod_enabled and state_name_cf == ready_cf:
+                if (self.dod_enabled and state_name_cf == ready_cf
+                        and self._issue_has_dod_label(project["id"], issue)):
                     has_work = True
                     try:
                         self.run_dod_define(project, issue, states)
