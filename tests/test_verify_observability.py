@@ -13,6 +13,8 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+
+import yaml
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -172,7 +174,7 @@ class TestVerifyEventFields(unittest.TestCase):
 
 class TestCodeRouteBudget(unittest.TestCase):
     def test_code_route_resolves_to_6000(self):
-        cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+        cfg = yaml.safe_load((ROOT / "config.example.yaml").read_text(encoding="utf-8"))
         routes = [r for r in parse_routes(cfg) if "代码" in (r.labels or [])]
         self.assertEqual(len(routes), 1)
         self.assertEqual(routes[0].max_tokens, 6000)
@@ -181,7 +183,7 @@ class TestCodeRouteBudget(unittest.TestCase):
         self.assertEqual(int(_default_cfg()["llm"]["max_tokens"]), 1600)
 
     def test_research_route_unchanged(self):
-        cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
+        cfg = yaml.safe_load((ROOT / "config.example.yaml").read_text(encoding="utf-8"))
         routes = [r for r in parse_routes(cfg) if "调研" in (r.labels or [])]
         self.assertEqual(len(routes), 1)
         self.assertEqual(routes[0].max_tokens, 6000)
