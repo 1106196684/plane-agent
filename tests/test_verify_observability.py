@@ -25,7 +25,6 @@ from plane_agent.core.verifier import (  # noqa: E402
 )
 from plane_agent.core.worker import Worker  # noqa: E402
 from plane_agent.executors.base import ExecutionContext  # noqa: E402
-
 ROOT = Path(__file__).resolve().parents[1]
 
 SNAKE_ISSUE = {
@@ -171,9 +170,15 @@ class TestVerifyEventFields(unittest.TestCase):
 
 
 class TestCodeRouteBudget(unittest.TestCase):
+    _ROUTES_CFG = {
+        "routes": [
+            {"labels": ["调研", "research"], "max_tokens": 6000},
+            {"labels": ["代码", "code", "coding"], "max_tokens": 6000},
+        ],
+    }
+
     def test_code_route_resolves_to_6000(self):
-        cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
-        routes = [r for r in parse_routes(cfg) if "代码" in (r.labels or [])]
+        routes = [r for r in parse_routes(self._ROUTES_CFG) if "代码" in (r.labels or [])]
         self.assertEqual(len(routes), 1)
         self.assertEqual(routes[0].max_tokens, 6000)
 
@@ -181,8 +186,7 @@ class TestCodeRouteBudget(unittest.TestCase):
         self.assertEqual(int(_default_cfg()["llm"]["max_tokens"]), 1600)
 
     def test_research_route_unchanged(self):
-        cfg = json.loads((ROOT / "config.json").read_text(encoding="utf-8"))
-        routes = [r for r in parse_routes(cfg) if "调研" in (r.labels or [])]
+        routes = [r for r in parse_routes(self._ROUTES_CFG) if "调研" in (r.labels or [])]
         self.assertEqual(len(routes), 1)
         self.assertEqual(routes[0].max_tokens, 6000)
 

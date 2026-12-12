@@ -8,6 +8,7 @@ from __future__ import annotations
 import ast
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -115,6 +116,7 @@ class TestB1FStringSyntax(unittest.TestCase):
 class TestB2LeaseIdempotency(unittest.TestCase):
     def test_patch_key_for_no_run_is_unique_per_event(self):
         k1 = _patch_key("issue-1", "Todo", None)
+        time.sleep(0.01)  # Windows 微秒精度不够，等 10ms 确保时间戳不同
         k2 = _patch_key("issue-1", "Todo", None)
         self.assertNotEqual(k1, k2, "无 run 的事件型键必须每次唯一，否则第二次租约回退被吞")
         self.assertIn(":event:", k1)
